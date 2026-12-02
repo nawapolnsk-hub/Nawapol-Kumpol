@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  ClipboardCheck,
   Database,
   Edit3,
   Eye,
@@ -15,14 +16,22 @@ import {
   X,
 } from 'lucide-react';
 import { apiClient, type UserAuthProfile } from '../services/apiClient.ts';
-import type {
-  AmortizationRow,
-  AuditLogEntry,
-  ConnectionStatus,
-  RhpTransaction,
+import {
+  ALL_RISK_CONTROL_STATUSES,
+  type AmortizationRow,
+  type AuditLogEntry,
+  type ConnectionStatus,
+  type RhpTransaction,
+  type RiskControlReviewStatus,
+  type RiskControlStatusHistoryEntry,
 } from '../types/rhp.ts';
 import { calculateRhpFinancials, formatPercent, formatTHB } from '../utils/rhpCalculator.ts';
-import { canUserDeleteTransaction } from '../utils/transactionLifecycle.ts';
+import {
+  canUserDeleteTransaction,
+  canUserUpdateRiskControlStatus,
+  normalizeRiskControlStatus,
+  RISK_CONTROL_STATUS_META,
+} from '../utils/transactionLifecycle.ts';
 import { ConfirmationModal } from './ConfirmationModal.tsx';
 import { PdfPreviewModal } from './PdfPreviewModal.tsx';
 
@@ -60,12 +69,20 @@ export function TransactionDatabaseView({
   const [filterDate, setFilterDate] = useState('');
   const [filterMonth, setFilterMonth] = useState('');
   const [filterYear, setFilterYear] = useState('');
-  const [filterStatus, setFilterStatus] = useState<
-    'All' | 'Draft' | 'Revision Required' | 'Approved' | 'Rejected'
-  >('All');
+  const [filterRiskStatus, setFilterRiskStatus] = useState<'All' | RiskControlReviewStatus>('All');
+  const [filterReviewFrom, setFilterReviewFrom] = useState('');
+  const [filterReviewTo, setFilterReviewTo] = useState('');
 
   const [selectedTx, setSelectedTx] = useState<RhpTransaction | null>(null);
+  const [selectedHistory, setSelectedHistory] = useState<RiskControlStatusHistoryEntry[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
   const [pdfTx, setPdfTx] = useState<RhpTransaction | null>(null);
+
+  // Risk Control Review Status Modal & Confirmation state
+  const [reviewingTx, setReviewingTx] = useState<RhpTransaction | null>(null);
+  const [reviewStatusDraft, setReviewStatusDraft] = useState<RiskControlReviewStatus>('Pending');
+  const [reviewRemarksDraft, setReviewRemarksDraft] = useState('');
+  const [confirmRiskReviewOpen, setConfirmRiskReviewOpen] = useState(false);
 
   // Amendment / Edit modal state
   const [editingTx, setEditingTx] = useState<RhpTransaction | null>(null);
@@ -91,6 +108,7 @@ export function TransactionDatabaseView({
       userProfile?.role === 'Super Admin' ||
       userProfile?.role === 'Risk Control'
   );
+  const canUpdateRiskControlStatus = canUserUpdateRiskControlStatus(userProfile?.role);
 
   const activeTransactions = useMemo(
     () => transactions.filter((tx) => !tx.isDeleted && tx.transactionStatus !== 'Deleted'),
@@ -120,22 +138,117 @@ export function TransactionDatabaseView({
     const q = searchQuery.trim().toLowerCase();
     return activeTransactions
       .filter((tx) => {
-        if (filterStatus !== 'All' && tx.transactionStatus !== filterStatus) return false;
+        const rcStatus = normalizeRiskControlStatus(tx.riskControlStatus);
+        if (filterRiskStatus !== 'All' && rcStatus !== filterRiskStatus) return false;
         if (filterDate && tx.transactionDate !== filterDate) return false;
         if (filterYear && !tx.transactionDate.startsWith(filterYear)) return false;
         if (filterMonth && tx.transactionDate.slice(5, 7) !== filterMonth) return false;
+
+        if (filterReviewFrom || filterReviewTo) {
+          const reviewedDate = (tx.riskControlReviewedAt || tx.lastUpdated || tx.timestamp || '').slice(0, 10);
+          if (!reviewedDate) return false;
+          if (filterReviewFrom && reviewedDate < filterReviewFrom) return false;
+          if (filterReviewTo && reviewedDate > filterReviewTo) return false;
+        }
+
         if (!q) return true;
         return (
           tx.rhpContractId.toLowerCase().includes(q) ||
           tx.customerId.toLowerCase().includes(q) ||
           tx.customerName.toLowerCase().includes(q) ||
           tx.machineSerialNumber.toLowerCase().includes(q) ||
-          tx.originalContractNumber.toLowerCase().includes(q)
+          tx.originalContractNumber.toLowerCase().includes(q) ||
+          (tx.riskControlRemarks || '').toLowerCase().includes(q)
         );
       })
       .slice()
       .reverse();
-  }, [activeTransactions, searchQuery, filterStatus, filterDate, filterMonth, filterYear]);
+  }, [
+    activeTransactions,
+    searchQuery,
+    filterRiskStatus,
+    filterDate,
+    filterMonth,
+    filterYear,
+    filterReviewFrom,
+    filterReviewTo,
+  ]);
+
+  const hasActiveFilters = Boolean(
+    searchQuery.trim() ||
+      filterDate ||
+      filterMonth ||
+      filterYear ||
+      filterRiskStatus !== 'All' ||
+      filterReviewFrom ||
+      filterReviewTo
+  );
+
+  const clearAllFilters = () => {
+    setSearchQuery('');
+    setFilterDate('');
+    setFilterMonth('');
+    setFilterYear('');
+    setFilterRiskStatus('All');
+    setFilterReviewFrom('');
+    setFilterReviewTo('');
+  };
+
+  const openDetailModal = async (tx: RhpTransaction) => {
+    setSelectedTx(tx);
+    setSelectedHistory(tx.riskControlHistory || []);
+    setHistoryLoading(true);
+    try {
+      const res = await apiClient.getRiskControlHistory(tx.rhpContractId);
+      setSelectedHistory(res.history);
+    } catch {
+      // Keep hydrated tx.riskControlHistory on fallback
+    } finally {
+      setHistoryLoading(false);
+    }
+  };
+
+  const openRiskReviewModal = (tx: RhpTransaction) => {
+    if (!canUpdateRiskControlStatus) return;
+    setReviewingTx(tx);
+    setReviewStatusDraft(normalizeRiskControlStatus(tx.riskControlStatus));
+    setReviewRemarksDraft(tx.riskControlRemarks || '');
+    setActionError(null);
+    setActionNotice(null);
+  };
+
+  const handleCommitRiskControlStatus = async () => {
+    if (!reviewingTx || !canUpdateRiskControlStatus) return;
+    setActionBusy(true);
+    setActionError(null);
+    setActionNotice(null);
+    try {
+      const res = await apiClient.updateRiskControlStatus(reviewingTx.rhpContractId, {
+        status: reviewStatusDraft,
+        remarks: reviewRemarksDraft.trim(),
+      });
+      const updatedTx = res.transaction;
+      setReviewingTx(null);
+      setConfirmRiskReviewOpen(false);
+      if (selectedTx?.rhpContractId === updatedTx.rhpContractId) {
+        setSelectedTx(updatedTx);
+        setSelectedHistory(updatedTx.riskControlHistory || res.review.history);
+      }
+      await onRefresh();
+      const meta = RISK_CONTROL_STATUS_META[reviewStatusDraft];
+      setActionNotice(
+        `อัปเดตสถานะการพิจารณา ${updatedTx.rhpContractId} เป็น ${meta.upperLabel} (${meta.thaiLabel}) เรียบร้อยแล้ว`
+      );
+    } catch (err) {
+      setActionError(
+        err instanceof Error
+          ? err.message
+          : 'ไม่สามารถบันทึกสถานะการพิจารณาของฝ่าย Risk Control ได้'
+      );
+    } finally {
+      setActionBusy(false);
+    }
+  };
 
   const getScheduleForTx = (tx: RhpTransaction): AmortizationRow[] => {
     const stored = schedulesByContract[tx.rhpContractId];
@@ -399,7 +512,7 @@ export function TransactionDatabaseView({
       {subTab === 'records' ? (
         <>
           {/* Search & Filters */}
-          <div className="rounded-xl border border-slate-200 bg-white p-4">
+          <div className="space-y-3 rounded-xl border border-slate-200 bg-white p-4">
             <div className="grid grid-cols-1 gap-3 md:grid-cols-12">
               <div className="relative md:col-span-4">
                 <Search className="pointer-events-none absolute top-2.5 left-3 h-4 w-4 text-slate-400" />
@@ -407,9 +520,25 @@ export function TransactionDatabaseView({
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="ค้นหา RHP ID, รหัส/ชื่อลูกค้า, Serial, สัญญาเดิม..."
+                  placeholder="ค้นหา RHP ID, รหัส/ชื่อลูกค้า, Serial, สัญญาเดิม, หมายเหตุ..."
                   className="w-full rounded-lg border border-slate-300 py-2 pr-3 pl-9 text-xs text-slate-900 focus:border-[#0F2942] focus:outline-none"
                 />
+              </div>
+
+              <div className="md:col-span-3">
+                <select
+                  value={filterRiskStatus}
+                  onChange={(e) =>
+                    setFilterRiskStatus(e.target.value as 'All' | RiskControlReviewStatus)
+                  }
+                  aria-label="กรองตามสถานะ Risk Control"
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-800"
+                >
+                  <option value="All">All Status (ทุกสถานะ Risk Control)</option>
+                  <option value="Approved">Approved (ผ่านการพิจารณา)</option>
+                  <option value="Pending">Pending (อยู่ระหว่างพิจารณา)</option>
+                  <option value="Not Approved">Not Approved (ไม่ผ่านการพิจารณา)</option>
+                </select>
               </div>
 
               <div className="md:col-span-2">
@@ -417,22 +546,23 @@ export function TransactionDatabaseView({
                   type="date"
                   value={filterDate}
                   onChange={(e) => setFilterDate(e.target.value)}
-                  aria-label="กรองตามวันที่"
+                  aria-label="กรองตามวันที่สร้างรายการ"
+                  title="วันที่สร้างรายการ"
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-xs text-slate-800"
                 />
               </div>
 
-              <div className="md:col-span-2">
+              <div className="md:col-span-1">
                 <select
                   value={filterMonth}
                   onChange={(e) => setFilterMonth(e.target.value)}
                   aria-label="กรองตามเดือน"
-                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-800"
+                  className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs text-slate-800"
                 >
                   <option value="">ทุกเดือน</option>
                   {Array.from({ length: 12 }, (_, i) => String(i + 1).padStart(2, '0')).map((m) => (
                     <option key={m} value={m}>
-                      เดือน {m}
+                      ด.{m}
                     </option>
                   ))}
                 </select>
@@ -453,29 +583,62 @@ export function TransactionDatabaseView({
                   ))}
                 </select>
               </div>
+            </div>
 
-              <div className="md:col-span-2">
-                <select
-                  value={filterStatus}
-                  onChange={(e) =>
-                    setFilterStatus(
-                      e.target.value as
-                        | 'All'
-                        | 'Draft'
-                        | 'Revision Required'
-                        | 'Approved'
-                        | 'Rejected'
-                    )
-                  }
-                  aria-label="กรองตามสถานะ"
-                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-800"
-                >
-                  <option value="All">ทุกสถานะ</option>
-                  <option value="Draft">Draft (รออนุมัติ)</option>
-                  <option value="Revision Required">Revision Required (ส่งกลับแก้ไข)</option>
-                  <option value="Approved">Approved (อนุมัติแล้ว)</option>
-                  <option value="Rejected">Rejected (ถูกปฏิเสธ)</option>
-                </select>
+            {/* Risk Control Review Date Range & Quick Status Segmented Filter */}
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-3">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(['All', ...ALL_RISK_CONTROL_STATUSES] as const).map((st) => {
+                  const active = filterRiskStatus === st;
+                  const count =
+                    st === 'All'
+                      ? activeTransactions.length
+                      : activeTransactions.filter(
+                          (tx) => normalizeRiskControlStatus(tx.riskControlStatus) === st
+                        ).length;
+                  return (
+                    <button
+                      key={st}
+                      type="button"
+                      onClick={() => setFilterRiskStatus(st)}
+                      className={`whitespace-nowrap rounded-md border px-2.5 py-1 text-[11px] font-semibold transition-colors tabular-nums ${
+                        active
+                          ? 'border-[#0F2942] bg-[#0F2942] text-white'
+                          : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      {st === 'All' ? 'All Status' : st} ({count})
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-600">
+                <span className="font-medium">ช่วงวันที่พิจารณา:</span>
+                <input
+                  type="date"
+                  value={filterReviewFrom}
+                  onChange={(e) => setFilterReviewFrom(e.target.value)}
+                  aria-label="วันที่เปลี่ยนสถานะเริ่มต้น"
+                  className="rounded-md border border-slate-300 px-2 py-1 font-mono text-[11px] text-slate-800"
+                />
+                <span>ถึง</span>
+                <input
+                  type="date"
+                  value={filterReviewTo}
+                  onChange={(e) => setFilterReviewTo(e.target.value)}
+                  aria-label="วันที่เปลี่ยนสถานะสิ้นสุด"
+                  className="rounded-md border border-slate-300 px-2 py-1 font-mono text-[11px] text-slate-800"
+                />
+                {hasActiveFilters && (
+                  <button
+                    type="button"
+                    onClick={clearAllFilters}
+                    className="whitespace-nowrap rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                  >
+                    ล้างตัวกรอง
+                  </button>
+                )}
               </div>
             </div>
           </div>
@@ -501,118 +664,136 @@ export function TransactionDatabaseView({
                       <th className="px-4 py-3 font-semibold">Serial / สัญญาเดิม</th>
                       <th className="px-4 py-3 text-right font-semibold">ยอด AR (THB)</th>
                       <th className="px-4 py-3 text-right font-semibold">ค่างวด/เดือน</th>
-                      <th className="px-4 py-3 font-semibold">สถานะ</th>
+                      <th className="px-4 py-3 font-semibold">สถานะ Risk Control</th>
                       <th className="px-4 py-3 text-right font-semibold">จัดการ</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {filteredTransactions.map((tx) => (
-                      <tr key={tx.rhpContractId} className="hover:bg-slate-50/80">
-                        <td className="px-4 py-3 font-mono font-semibold text-[#0F2942] whitespace-nowrap">
-                          {tx.rhpContractId}
-                        </td>
-                        <td className="px-4 py-3 font-mono text-slate-600 whitespace-nowrap tabular-nums">
-                          {tx.transactionDate}
-                        </td>
-                        <td className="px-4 py-3">
-                          <div className="font-medium text-slate-900">{tx.customerName}</div>
-                          <div className="font-mono text-[11px] text-slate-500">{tx.customerId}</div>
-                        </td>
-                        <td className="px-4 py-3 font-mono text-[11px] text-slate-600">
-                          <div>SN: {tx.machineSerialNumber}</div>
-                          <div>Orig: {tx.originalContractNumber}</div>
-                        </td>
-                        <td className="px-4 py-3 text-right font-mono font-semibold text-slate-900 tabular-nums whitespace-nowrap">
-                          {formatTHB(tx.ar)}
-                        </td>
-                        <td className="px-4 py-3 text-right font-mono font-semibold text-emerald-700 tabular-nums whitespace-nowrap">
-                          {formatTHB(tx.monthlyInstallment)}
-                          <div className="text-[11px] font-normal text-slate-500">
-                            {tx.installmentPeriod} งวด · {tx.interestMethod}
-                          </div>
-                        </td>
-                        <td className="px-4 py-3 whitespace-nowrap">
-                          <span
-                            className={`font-semibold ${
-                              tx.transactionStatus === 'Approved'
-                                ? 'text-emerald-700'
-                                : tx.transactionStatus === 'Rejected'
-                                  ? 'text-red-700'
-                                  : tx.transactionStatus === 'Revision Required'
-                                    ? 'text-[#0F2942]'
-                                    : 'text-amber-700'
-                            }`}
-                          >
-                            {tx.transactionStatus}
-                          </span>
-                        </td>
-                        <td className="px-4 py-3 text-right whitespace-nowrap">
-                          <div className="inline-flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => setSelectedTx(tx)}
-                              className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
-                            >
-                              <Eye className="h-3 w-3" />
-                              ดูรายละเอียด
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setPdfTx(tx)}
-                              className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-[#0F2942] hover:bg-slate-50"
-                            >
-                              <FileText className="h-3 w-3" />
-                              PDF
-                            </button>
-                            {(tx.transactionStatus === 'Draft' ||
-                              tx.transactionStatus === 'Revision Required') &&
-                              userProfile?.canApprove && (
+                    {filteredTransactions.map((tx) => {
+                      const rcStatus = normalizeRiskControlStatus(tx.riskControlStatus);
+                      const rcMeta = RISK_CONTROL_STATUS_META[rcStatus];
+                      const rcTone =
+                        rcStatus === 'Approved'
+                          ? 'text-emerald-700'
+                          : rcStatus === 'Not Approved'
+                            ? 'text-red-700'
+                            : 'text-amber-700';
+
+                      return (
+                        <tr key={tx.rhpContractId} className="hover:bg-slate-50/80">
+                          <td className="px-4 py-3 font-mono font-semibold text-[#0F2942] whitespace-nowrap">
+                            {tx.rhpContractId}
+                          </td>
+                          <td className="px-4 py-3 font-mono text-slate-600 whitespace-nowrap tabular-nums">
+                            {tx.transactionDate}
+                          </td>
+                          <td className="px-4 py-3">
+                            <div className="font-medium text-slate-900">{tx.customerName}</div>
+                            <div className="font-mono text-[11px] text-slate-500">{tx.customerId}</div>
+                          </td>
+                          <td className="px-4 py-3 font-mono text-[11px] text-slate-600">
+                            <div>SN: {tx.machineSerialNumber}</div>
+                            <div>Orig: {tx.originalContractNumber}</div>
+                          </td>
+                          <td className="px-4 py-3 text-right font-mono font-semibold text-slate-900 tabular-nums whitespace-nowrap">
+                            {formatTHB(tx.ar)}
+                          </td>
+                          <td className="px-4 py-3 text-right font-mono font-semibold text-emerald-700 tabular-nums whitespace-nowrap">
+                            {formatTHB(tx.monthlyInstallment)}
+                            <div className="text-[11px] font-normal text-slate-500">
+                              {tx.installmentPeriod} งวด · {tx.interestMethod}
+                            </div>
+                          </td>
+                          <td className="px-4 py-3">
+                            <div className={`font-semibold whitespace-nowrap ${rcTone}`}>
+                              {rcMeta.upperLabel}
+                              <span className="ml-1.5 text-[11px] font-medium">
+                                ({rcMeta.shortThai})
+                              </span>
+                            </div>
+                            <div className="mt-0.5 text-[11px] text-slate-500 tabular-nums">
+                              {(tx.riskControlReviewedAt || tx.lastUpdated || tx.timestamp).slice(0, 16)}
+                              {tx.riskControlRemarks ? ' · มีหมายเหตุ' : ''}
+                            </div>
+                          </td>
+                          <td className="px-4 py-3 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => void openDetailModal(tx)}
+                                className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                              >
+                                <Eye className="h-3 w-3" />
+                                ดูรายละเอียด
+                              </button>
+                              {canUpdateRiskControlStatus && (
                                 <button
                                   type="button"
-                                  onClick={() => setConfirmApproveTx(tx)}
-                                  className="inline-flex items-center gap-1 rounded bg-emerald-700 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-800"
+                                  onClick={() => openRiskReviewModal(tx)}
+                                  className="inline-flex items-center gap-1 rounded border border-[#0F2942]/30 bg-slate-50 px-2.5 py-1 text-[11px] font-semibold text-[#0F2942] hover:bg-slate-100"
                                 >
-                                  <CheckCircle2 className="h-3 w-3" />
-                                  อนุมัติ
+                                  <ClipboardCheck className="h-3 w-3" />
+                                  กำหนดสถานะ
                                 </button>
                               )}
-                            {(((tx.transactionStatus === 'Draft' ||
-                              tx.transactionStatus === 'Revision Required') &&
-                              canEditDraft) ||
-                              (tx.transactionStatus === 'Approved' && userProfile?.canApprove)) && (
                               <button
                                 type="button"
-                                onClick={() => openEditModal(tx)}
-                                className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
-                                title={
-                                  tx.transactionStatus === 'Approved'
-                                    ? 'ขอแก้ไขรายการที่อนุมัติแล้ว (บันทึก Audit Log)'
-                                    : 'แก้ไขรายการสัญญาเพื่อนำเสนอใหม่อีกครั้ง'
-                                }
+                                onClick={() => setPdfTx(tx)}
+                                className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-[#0F2942] hover:bg-slate-50"
                               >
-                                {tx.transactionStatus === 'Approved' ? (
-                                  <Lock className="h-3 w-3 text-amber-600" />
-                                ) : (
-                                  <Edit3 className="h-3 w-3" />
+                                <FileText className="h-3 w-3" />
+                                PDF
+                              </button>
+                              {(tx.transactionStatus === 'Draft' ||
+                                tx.transactionStatus === 'Revision Required') &&
+                                userProfile?.canApprove && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmApproveTx(tx)}
+                                    className="inline-flex items-center gap-1 rounded bg-emerald-700 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-800"
+                                  >
+                                    <CheckCircle2 className="h-3 w-3" />
+                                    อนุมัติ
+                                  </button>
                                 )}
-                                แก้ไข
-                              </button>
-                            )}
-                            {canUserDeleteTransaction(userProfile, tx) && (
-                              <button
-                                type="button"
-                                onClick={() => openDeleteModal(tx)}
-                                className="inline-flex items-center gap-1 rounded border border-red-200 bg-white px-2.5 py-1 text-[11px] font-medium text-red-700 hover:bg-red-50"
-                                title="ลบรายการ (Soft Delete)"
-                              >
-                                <Trash2 className="h-3 w-3" />
-                                ลบ
-                              </button>
-                            )}
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
+                              {(((tx.transactionStatus === 'Draft' ||
+                                tx.transactionStatus === 'Revision Required') &&
+                                canEditDraft) ||
+                                (tx.transactionStatus === 'Approved' && userProfile?.canApprove)) && (
+                                <button
+                                  type="button"
+                                  onClick={() => openEditModal(tx)}
+                                  className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                                  title={
+                                    tx.transactionStatus === 'Approved'
+                                      ? 'ขอแก้ไขรายการที่อนุมัติแล้ว (บันทึก Audit Log)'
+                                      : 'แก้ไขรายการสัญญาเพื่อนำเสนอใหม่อีกครั้ง'
+                                  }
+                                >
+                                  {tx.transactionStatus === 'Approved' ? (
+                                    <Lock className="h-3 w-3 text-amber-600" />
+                                  ) : (
+                                    <Edit3 className="h-3 w-3" />
+                                  )}
+                                  แก้ไข
+                                </button>
+                              )}
+                              {canUserDeleteTransaction(userProfile, tx) && (
+                                <button
+                                  type="button"
+                                  onClick={() => openDeleteModal(tx)}
+                                  className="inline-flex items-center gap-1 rounded border border-red-200 bg-white px-2.5 py-1 text-[11px] font-medium text-red-700 hover:bg-red-50"
+                                  title="ลบรายการ (Soft Delete)"
+                                >
+                                  <Trash2 className="h-3 w-3" />
+                                  ลบ
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -672,7 +853,7 @@ export function TransactionDatabaseView({
                         <div className="inline-flex items-center gap-1.5">
                           <button
                             type="button"
-                            onClick={() => setSelectedTx(tx)}
+                            onClick={() => void openDetailModal(tx)}
                             className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
                           >
                             <Eye className="h-3 w-3" />
@@ -743,135 +924,262 @@ export function TransactionDatabaseView({
       )}
 
       {/* Detail Modal */}
-      {selectedTx && (
-        <div
-          className="fixed inset-0 z-40 flex items-center justify-center bg-slate-900/50 p-4"
-          role="dialog"
-          aria-modal="true"
-        >
-          <div className="flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xl">
-            <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4">
-              <div>
-                <h3 className="font-mono text-base font-bold text-[#0F2942]">
-                  {selectedTx.rhpContractId}
-                </h3>
-                <p className="text-xs text-slate-500">
-                  {selectedTx.customerName} ({selectedTx.customerId}) · สถานะ:{' '}
-                  <span
-                    className={
-                      selectedTx.transactionStatus === 'Approved'
-                        ? 'font-semibold text-emerald-700'
-                        : 'font-semibold text-amber-700'
-                    }
+      {selectedTx && (() => {
+        const detailRcStatus = normalizeRiskControlStatus(selectedTx.riskControlStatus);
+        const detailRcMeta = RISK_CONTROL_STATUS_META[detailRcStatus];
+        const detailHistory =
+          selectedHistory.length > 0 ? selectedHistory : selectedTx.riskControlHistory || [];
+
+        const detailBannerClass =
+          detailRcStatus === 'Approved'
+            ? 'border-emerald-200 bg-emerald-50/70'
+            : detailRcStatus === 'Not Approved'
+              ? 'border-red-200 bg-red-50/70'
+              : 'border-amber-200 bg-amber-50/70';
+
+        const detailTextClass =
+          detailRcStatus === 'Approved'
+            ? 'text-emerald-800'
+            : detailRcStatus === 'Not Approved'
+              ? 'text-red-800'
+              : 'text-amber-800';
+
+        return (
+          <div
+            className="fixed inset-0 z-40 flex items-center justify-center bg-slate-900/50 p-4"
+            role="dialog"
+            aria-modal="true"
+          >
+            <div className="flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xl">
+              <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4">
+                <div>
+                  <h3 className="font-mono text-base font-bold text-[#0F2942]">
+                    {selectedTx.rhpContractId}
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    {selectedTx.customerName} ({selectedTx.customerId}) · สถานะเอกสาร:{' '}
+                    <span className="font-semibold text-slate-800">
+                      {selectedTx.transactionStatus}
+                    </span>
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  {canUpdateRiskControlStatus &&
+                    !selectedTx.isDeleted &&
+                    selectedTx.transactionStatus !== 'Deleted' && (
+                      <button
+                        type="button"
+                        onClick={() => openRiskReviewModal(selectedTx)}
+                        className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-[#0F2942] hover:bg-slate-50"
+                      >
+                        <ClipboardCheck className="h-3.5 w-3.5" />
+                        เปลี่ยนสถานะ Risk Control
+                      </button>
+                    )}
+                  <button
+                    type="button"
+                    onClick={() => setPdfTx(selectedTx)}
+                    className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg bg-[#0F2942] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#1E3A5F]"
                   >
-                    {selectedTx.transactionStatus}
-                  </span>
-                </p>
-              </div>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setPdfTx(selectedTx)}
-                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg bg-[#0F2942] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#1E3A5F]"
-                >
-                  <FileText className="h-3.5 w-3.5" />
-                  ดาวน์โหลด PDF
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setSelectedTx(null)}
-                  className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-            </div>
-
-            <div className="flex-1 space-y-5 overflow-y-auto p-6">
-              <div className="grid grid-cols-2 gap-4 text-xs sm:grid-cols-4">
-                <div>
-                  <span className="text-slate-500">Machine Serial</span>
-                  <p className="font-mono font-semibold text-slate-900">
-                    {selectedTx.machineSerialNumber}
-                  </p>
-                </div>
-                <div>
-                  <span className="text-slate-500">Original Contract</span>
-                  <p className="font-mono font-semibold text-slate-900">
-                    {selectedTx.originalContractNumber}
-                  </p>
-                </div>
-                <div>
-                  <span className="text-slate-500">ยอด AR</span>
-                  <p className="font-mono font-bold text-[#0F2942] tabular-nums">
-                    {formatTHB(selectedTx.ar)} THB
-                  </p>
-                </div>
-                <div>
-                  <span className="text-slate-500">ค่างวดต่อเดือน</span>
-                  <p className="font-mono font-bold text-emerald-700 tabular-nums">
-                    {formatTHB(selectedTx.monthlyInstallment)} THB
-                  </p>
-                </div>
-                <div>
-                  <span className="text-slate-500">เงินดาวน์</span>
-                  <p className="font-mono font-semibold text-slate-900 tabular-nums">
-                    {formatTHB(selectedTx.downPaymentAmount)} THB (
-                    {formatPercent(selectedTx.downPaymentPercentage, 2)})
-                  </p>
-                </div>
-                <div>
-                  <span className="text-slate-500">ยอดจัดไฟแนนซ์</span>
-                  <p className="font-mono font-semibold text-slate-900 tabular-nums">
-                    {formatTHB(selectedTx.financedPrincipal)} THB
-                  </p>
-                </div>
-                <div>
-                  <span className="text-slate-500">ดอกเบี้ยรวม / วิธีคิด</span>
-                  <p className="font-mono font-semibold text-slate-900 tabular-nums">
-                    {formatTHB(selectedTx.totalInterest)} THB ({selectedTx.interestMethod})
-                  </p>
-                </div>
-                <div>
-                  <span className="text-slate-500">ผู้จัดทำ / ผู้อนุมัติ</span>
-                  <p className="font-mono text-slate-700">
-                    {selectedTx.createdBy} / {selectedTx.approvedBy || '-'}
-                  </p>
+                    <FileText className="h-3.5 w-3.5" />
+                    ดาวน์โหลด PDF
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedTx(null)}
+                    className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
                 </div>
               </div>
 
-              <div className="overflow-x-auto rounded-lg border border-slate-200">
-                <table className="w-full text-left text-xs">
-                  <thead className="bg-slate-50 text-slate-700">
-                    <tr className="border-b border-slate-200">
-                      <th className="px-3 py-2 text-center font-semibold">งวด</th>
-                      <th className="px-3 py-2 text-right font-semibold">เงินต้นก่อนชำระ</th>
-                      <th className="px-3 py-2 text-right font-semibold">เงินต้นชำระ</th>
-                      <th className="px-3 py-2 text-right font-semibold">ดอกเบี้ย</th>
-                      <th className="px-3 py-2 text-right font-semibold">ยอดชำระ</th>
-                      <th className="px-3 py-2 text-right font-semibold">คงเหลือ</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 font-mono tabular-nums">
-                    {getScheduleForTx(selectedTx).map((r) => (
-                      <tr key={r.installmentNo}>
-                        <td className="px-3 py-1.5 text-center">{r.installmentNo}</td>
-                        <td className="px-3 py-1.5 text-right">{formatTHB(r.beginningPrincipal)}</td>
-                        <td className="px-3 py-1.5 text-right">{formatTHB(r.principalPaid)}</td>
-                        <td className="px-3 py-1.5 text-right">{formatTHB(r.interestPaid)}</td>
-                        <td className="px-3 py-1.5 text-right font-semibold text-[#0F2942]">
-                          {formatTHB(r.monthlyPayment)}
-                        </td>
-                        <td className="px-3 py-1.5 text-right">{formatTHB(r.endingPrincipal)}</td>
+              <div className="flex-1 space-y-5 overflow-y-auto p-6">
+                {/* Risk Control Review Status Card */}
+                <div className={`rounded-xl border p-4 ${detailBannerClass}`}>
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div>
+                      <p className="text-[11px] font-semibold tracking-wider text-slate-600 uppercase">
+                        Risk Control Review Status / สถานะการพิจารณาโดยฝ่ายควบคุมความเสี่ยง
+                      </p>
+                      <p className={`mt-1 text-base font-bold ${detailTextClass}`}>
+                        {detailRcMeta.upperLabel} — {detailRcMeta.thaiLabel}
+                      </p>
+                    </div>
+                    <div className="text-right text-[11px] text-slate-600 tabular-nums">
+                      <div>
+                        พิจารณาล่าสุด:{' '}
+                        <span className="font-mono font-semibold text-slate-900">
+                          {selectedTx.riskControlReviewedAt ||
+                            selectedTx.lastUpdated ||
+                            selectedTx.timestamp}
+                        </span>
+                      </div>
+                      <div>
+                        ผู้ดำเนินการ:{' '}
+                        <span className="font-mono font-semibold text-slate-900">
+                          {selectedTx.riskControlReviewedByName
+                            ? `${selectedTx.riskControlReviewedByName} (${selectedTx.riskControlReviewedBy})`
+                            : selectedTx.riskControlReviewedBy || selectedTx.createdBy || '-'}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                  {selectedTx.riskControlRemarks && (
+                    <div className="mt-3 rounded-lg border border-slate-200/80 bg-white/80 px-3.5 py-2.5 text-xs text-slate-800">
+                      <span className="font-semibold text-slate-700">
+                        หมายเหตุผลการพิจารณา (Review Remarks):{' '}
+                      </span>
+                      {selectedTx.riskControlRemarks}
+                    </div>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-2 gap-4 text-xs sm:grid-cols-4">
+                  <div>
+                    <span className="text-slate-500">Machine Serial</span>
+                    <p className="font-mono font-semibold text-slate-900">
+                      {selectedTx.machineSerialNumber}
+                    </p>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">Original Contract</span>
+                    <p className="font-mono font-semibold text-slate-900">
+                      {selectedTx.originalContractNumber}
+                    </p>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">ยอด AR</span>
+                    <p className="font-mono font-bold text-[#0F2942] tabular-nums">
+                      {formatTHB(selectedTx.ar)} THB
+                    </p>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">ค่างวดต่อเดือน</span>
+                    <p className="font-mono font-bold text-emerald-700 tabular-nums">
+                      {formatTHB(selectedTx.monthlyInstallment)} THB
+                    </p>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">เงินดาวน์</span>
+                    <p className="font-mono font-semibold text-slate-900 tabular-nums">
+                      {formatTHB(selectedTx.downPaymentAmount)} THB (
+                      {formatPercent(selectedTx.downPaymentPercentage, 2)})
+                    </p>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">ยอดจัดไฟแนนซ์</span>
+                    <p className="font-mono font-semibold text-slate-900 tabular-nums">
+                      {formatTHB(selectedTx.financedPrincipal)} THB
+                    </p>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">ดอกเบี้ยรวม / วิธีคิด</span>
+                    <p className="font-mono font-semibold text-slate-900 tabular-nums">
+                      {formatTHB(selectedTx.totalInterest)} THB ({selectedTx.interestMethod})
+                    </p>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">ผู้จัดทำ / ผู้อนุมัติ</span>
+                    <p className="font-mono text-slate-700">
+                      {selectedTx.createdBy} / {selectedTx.approvedBy || '-'}
+                    </p>
+                  </div>
+                </div>
+
+                {/* Append-Only Risk Control Status History */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <h4 className="text-xs font-semibold text-slate-900">
+                      ประวัติการเปลี่ยนสถานะ (Risk Control Status History)
+                    </h4>
+                    {historyLoading && (
+                      <span className="text-[11px] text-slate-500">กำลังโหลดประวัติ...</span>
+                    )}
+                  </div>
+                  {detailHistory.length === 0 ? (
+                    <div className="rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-500">
+                      ยังไม่มีประวัติการเปลี่ยนสถานะ (สถานะเริ่มต้น: Pending)
+                    </div>
+                  ) : (
+                    <div className="overflow-x-auto rounded-lg border border-slate-200">
+                      <table className="w-full text-left text-xs">
+                        <thead className="bg-slate-50 text-slate-600">
+                          <tr className="border-b border-slate-200">
+                            <th className="px-3 py-2 font-semibold">วันเวลาที่ดำเนินการ</th>
+                            <th className="px-3 py-2 font-semibold">สถานะเดิม</th>
+                            <th className="px-3 py-2 font-semibold">สถานะใหม่</th>
+                            <th className="px-3 py-2 font-semibold">ผู้ดำเนินการ</th>
+                            <th className="px-3 py-2 font-semibold">หมายเหตุ</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {detailHistory.map((item, idx) => (
+                            <tr key={`${item.reviewedAt}-${idx}`}>
+                              <td className="px-3 py-2 font-mono text-slate-600 whitespace-nowrap tabular-nums">
+                                {item.reviewedAt}
+                              </td>
+                              <td className="px-3 py-2 font-medium text-slate-600 whitespace-nowrap">
+                                {item.oldStatus}
+                              </td>
+                              <td
+                                className={`px-3 py-2 font-semibold whitespace-nowrap ${
+                                  item.newStatus === 'Approved'
+                                    ? 'text-emerald-700'
+                                    : item.newStatus === 'Not Approved'
+                                      ? 'text-red-700'
+                                      : 'text-amber-700'
+                                }`}
+                              >
+                                {item.newStatus}
+                              </td>
+                              <td className="px-3 py-2 font-mono text-slate-700">
+                                {item.reviewedByName
+                                  ? `${item.reviewedByName} (${item.reviewedBy})`
+                                  : item.reviewedBy}
+                              </td>
+                              <td className="px-3 py-2 text-slate-700">{item.remarks || '-'}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+
+                <div className="overflow-x-auto rounded-lg border border-slate-200">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-slate-50 text-slate-700">
+                      <tr className="border-b border-slate-200">
+                        <th className="px-3 py-2 text-center font-semibold">งวด</th>
+                        <th className="px-3 py-2 text-right font-semibold">เงินต้นก่อนชำระ</th>
+                        <th className="px-3 py-2 text-right font-semibold">เงินต้นชำระ</th>
+                        <th className="px-3 py-2 text-right font-semibold">ดอกเบี้ย</th>
+                        <th className="px-3 py-2 text-right font-semibold">ยอดชำระ</th>
+                        <th className="px-3 py-2 text-right font-semibold">คงเหลือ</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 font-mono tabular-nums">
+                      {getScheduleForTx(selectedTx).map((r) => (
+                        <tr key={r.installmentNo}>
+                          <td className="px-3 py-1.5 text-center">{r.installmentNo}</td>
+                          <td className="px-3 py-1.5 text-right">{formatTHB(r.beginningPrincipal)}</td>
+                          <td className="px-3 py-1.5 text-right">{formatTHB(r.principalPaid)}</td>
+                          <td className="px-3 py-1.5 text-right">{formatTHB(r.interestPaid)}</td>
+                          <td className="px-3 py-1.5 text-right font-semibold text-[#0F2942]">
+                            {formatTHB(r.monthlyPayment)}
+                          </td>
+                          <td className="px-3 py-1.5 text-right">{formatTHB(r.endingPrincipal)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
               </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Edit / Post-Approval Amendment Modal */}
       {editingTx && (
@@ -1186,6 +1494,163 @@ export function TransactionDatabaseView({
           </div>
         </div>
       )}
+
+      {/* Risk Control Review Status Modal */}
+      {reviewingTx && canUpdateRiskControlStatus && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="rc-status-modal-title"
+        >
+          <div className="w-full max-w-lg rounded-xl border border-slate-200 bg-white shadow-xl">
+            <div className="flex items-start justify-between gap-4 border-b border-slate-100 px-6 py-4">
+              <div>
+                <h3 id="rc-status-modal-title" className="text-base font-semibold text-slate-900">
+                  กำหนดสถานะการพิจารณา (Risk Control Review Status)
+                </h3>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  เลขที่สัญญา <span className="font-mono font-bold text-[#0F2942]">{reviewingTx.rhpContractId}</span> ·{' '}
+                  {reviewingTx.customerName} ({reviewingTx.customerId})
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReviewingTx(null)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-4 px-6 py-5 text-xs">
+              <div className="flex items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5">
+                <span className="text-slate-600">สถานะปัจจุบัน (Current Status):</span>
+                <span className="font-semibold text-slate-900">
+                  {RISK_CONTROL_STATUS_META[normalizeRiskControlStatus(reviewingTx.riskControlStatus)].upperLabel} —{' '}
+                  {RISK_CONTROL_STATUS_META[normalizeRiskControlStatus(reviewingTx.riskControlStatus)].shortThai}
+                </span>
+              </div>
+
+              <div className="space-y-2">
+                <label className="block font-semibold text-slate-700">
+                  เลือกสถานะผลการพิจารณาใหม่ (Select Status)
+                </label>
+                <div className="space-y-2">
+                  {ALL_RISK_CONTROL_STATUSES.map((statusOption) => {
+                    const meta = RISK_CONTROL_STATUS_META[statusOption];
+                    const selected = reviewStatusDraft === statusOption;
+                    const boxClass = selected
+                      ? statusOption === 'Approved'
+                        ? 'border-emerald-700 bg-emerald-50/70'
+                        : statusOption === 'Not Approved'
+                          ? 'border-red-700 bg-red-50/70'
+                          : 'border-amber-600 bg-amber-50/70'
+                      : 'border-slate-200 bg-white hover:bg-slate-50';
+
+                    const titleClass =
+                      statusOption === 'Approved'
+                        ? 'text-emerald-800'
+                        : statusOption === 'Not Approved'
+                          ? 'text-red-800'
+                          : 'text-amber-800';
+
+                    return (
+                      <label
+                        key={statusOption}
+                        className={`flex cursor-pointer items-start gap-3 rounded-lg border p-3 transition-colors ${boxClass}`}
+                      >
+                        <input
+                          type="radio"
+                          name="rc-review-status"
+                          value={statusOption}
+                          checked={selected}
+                          onChange={() => setReviewStatusDraft(statusOption)}
+                          className="mt-0.5 h-4 w-4 accent-[#0F2942]"
+                        />
+                        <div className="flex-1">
+                          <div className={`font-bold ${titleClass}`}>
+                            {meta.upperLabel} — {meta.thaiLabel}
+                          </div>
+                          <div className="mt-0.5 text-[11px] text-slate-600">{meta.description}</div>
+                        </div>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="font-semibold text-slate-700">
+                    หมายเหตุผลการพิจารณา (Review Remarks — ไม่บังคับ)
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setReviewRemarksDraft(RISK_CONTROL_STATUS_META[reviewStatusDraft].sampleRemark)
+                    }
+                    className="text-[11px] font-medium text-[#0F2942] underline hover:text-[#1E3A5F]"
+                  >
+                    ใส่ข้อความตัวอย่าง
+                  </button>
+                </div>
+                <textarea
+                  rows={3}
+                  maxLength={1000}
+                  value={reviewRemarksDraft}
+                  onChange={(e) => setReviewRemarksDraft(e.target.value)}
+                  placeholder="ระบุหมายเหตุหรือเงื่อนไขประกอบการพิจารณาสำหรับฝ่ายขาย (ถ้ามี)..."
+                  className="mt-1.5 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900 focus:border-[#0F2942] focus:outline-none"
+                />
+                {reviewStatusDraft === 'Not Approved' && !reviewRemarksDraft.trim() && (
+                  <p className="mt-1 text-[11px] text-amber-700">
+                    แนะนำให้ระบุหมายเหตุประกอบเมื่อเลือก Not Approved เพื่อแจ้งเหตุผลให้ฝ่ายขายทราบ
+                  </p>
+                )}
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 border-t border-slate-100 px-6 py-4">
+              <button
+                type="button"
+                onClick={() => setReviewingTx(null)}
+                disabled={actionBusy}
+                className="whitespace-nowrap rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                ยกเลิก
+              </button>
+              <button
+                type="button"
+                disabled={actionBusy}
+                onClick={() => setConfirmRiskReviewOpen(true)}
+                className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg bg-[#0F2942] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1E3A5F] disabled:opacity-50"
+              >
+                <ClipboardCheck className="h-3.5 w-3.5" />
+                บันทึกสถานะการพิจารณา
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <ConfirmationModal
+        open={confirmRiskReviewOpen && Boolean(reviewingTx)}
+        title={`ยืนยันการเปลี่ยนสถานะ Risk Control (${reviewingTx?.rhpContractId || ''})`}
+        description="ระบบจะบันทึกสถานะล่าสุด ชื่อผู้ดำเนินการ วันเวลา และเก็บประวัติการเปลี่ยนแปลงแบบย้อนหลังโดยไม่เขียนทับรายการเดิม"
+        details={[
+          `ลูกค้า: ${reviewingTx?.customerName || ''} (${reviewingTx?.customerId || ''})`,
+          `สถานะเดิม: ${normalizeRiskControlStatus(reviewingTx?.riskControlStatus)}`,
+          `สถานะใหม่: ${reviewStatusDraft} (${RISK_CONTROL_STATUS_META[reviewStatusDraft].thaiLabel})`,
+          `หมายเหตุ: ${reviewRemarksDraft.trim() || '(ไม่ได้ระบุหมายเหตุ)'}`,
+        ]}
+        tone={reviewStatusDraft === 'Not Approved' ? 'warning' : 'primary'}
+        busy={actionBusy}
+        onCancel={() => setConfirmRiskReviewOpen(false)}
+        onConfirm={() => {
+          void handleCommitRiskControlStatus();
+        }}
+      />
 
       <PdfPreviewModal
         open={Boolean(pdfTx)}

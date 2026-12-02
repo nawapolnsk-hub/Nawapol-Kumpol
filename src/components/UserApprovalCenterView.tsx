@@ -41,6 +41,7 @@ export function UserApprovalCenterView({
   const [tab, setTab] = useState<FilterTab>('pending');
   const [users, setUsers] = useState<UserPermissionEntry[]>([]);
   const [userAuditLogs, setUserAuditLogs] = useState<AuditLogEntry[]>([]);
+  const [primarySuperAdminEmail, setPrimarySuperAdminEmail] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -52,7 +53,9 @@ export function UserApprovalCenterView({
     target: UserPermissionEntry;
   } | null>(null);
   const [selectedRole, setSelectedRole] = useState<UserRole>('Risk Control');
+  const [approverMachineStatusPerm, setApproverMachineStatusPerm] = useState(false);
   const [reviewNote, setReviewNote] = useState('');
+  const [confirmMfaCode, setConfirmMfaCode] = useState('');
 
   const isSuperAdmin = userProfile?.role === 'Super Admin';
 
@@ -64,6 +67,7 @@ export function UserApprovalCenterView({
       const res = await apiClient.getAdminUsers();
       setUsers(res.users);
       setUserAuditLogs(res.userAuditLogs);
+      setPrimarySuperAdminEmail(res.primarySuperAdminEmail ?? null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'ไม่สามารถโหลดรายชื่อผู้สมัครและผู้ใช้งานได้');
     } finally {
@@ -120,15 +124,31 @@ export function UserApprovalCenterView({
     );
   }
 
+  const isPrimarySuperAdminTarget = (email: string) =>
+    Boolean(primarySuperAdminEmail) &&
+    email.trim().toLowerCase() === primarySuperAdminEmail!.trim().toLowerCase();
+
+  const modalRequiresPrimaryMfa = Boolean(
+    modalAction &&
+      isPrimarySuperAdminTarget(modalAction.target.email) &&
+      (modalAction.action === 'suspend' ||
+        modalAction.action === 'reject' ||
+        modalAction.action === 'reset_mfa' ||
+        (modalAction.action === 'change_role' && selectedRole !== 'Super Admin'))
+  );
+
   const openActionModal = (
     action: 'approve' | 'reject' | 'suspend' | 'reactivate' | 'change_role' | 'reset_mfa',
     target: UserPermissionEntry
   ) => {
     setModalAction({ action, target });
-    setSelectedRole(
-      target.accountStatus === 'Pending Approval' ? 'Risk Control' : target.role
+    const nextRole = target.accountStatus === 'Pending Approval' ? 'Risk Control' : target.role;
+    setSelectedRole(nextRole);
+    setApproverMachineStatusPerm(
+      nextRole === 'Approver' ? Boolean(target.canUpdateMachineStatus) : false
     );
     setReviewNote('');
+    setConfirmMfaCode('');
     setError(null);
   };
 
@@ -144,6 +164,17 @@ export function UserApprovalCenterView({
       setError('การปรับสิทธิ์เป็น Super Admin จำเป็นต้องระบุเหตุผลใน Audit Log');
       return;
     }
+    const cleanedMfa = confirmMfaCode.replace(/\s+/g, '');
+    if (modalRequiresPrimaryMfa) {
+      if (!reviewNote.trim()) {
+        setError('กรุณาระบุเหตุผลประกอบการแก้ไขบัญชี Super Admin หลักเพื่อบันทึกใน Audit Log');
+        return;
+      }
+      if (!/^\d{6}$/.test(cleanedMfa)) {
+        setError('กรุณากรอกรหัส OTP 6 หลักจาก Authenticator เพื่อยืนยันสิทธิ์การแก้ไขบัญชี Super Admin หลัก');
+        return;
+      }
+    }
 
     setBusy(true);
     setError(null);
@@ -155,9 +186,16 @@ export function UserApprovalCenterView({
           action === 'approve' || action === 'change_role' || action === 'reactivate'
             ? selectedRole
             : undefined,
+        canUpdateMachineStatus:
+          (action === 'approve' || action === 'change_role' || action === 'reactivate') &&
+          selectedRole === 'Approver'
+            ? approverMachineStatusPerm
+            : undefined,
         reviewNote: reviewNote.trim() || undefined,
+        mfaCode: modalRequiresPrimaryMfa ? cleanedMfa : undefined,
       });
       setModalAction(null);
+      setConfirmMfaCode('');
       setNotice(`อัปเดตสถานะบัญชี ${target.email} เรียบร้อยแล้ว`);
       await loadUsers();
       if (onUsersUpdated) {
@@ -374,9 +412,18 @@ export function UserApprovalCenterView({
                           )}
                         </td>
                         <td className="px-4 py-3 font-semibold text-slate-900 whitespace-nowrap">
-                          {u.accountStatus === 'Pending Approval' || u.accountStatus === 'Pending Verification'
-                            ? 'ยังไม่กำหนด (รอ Approve)'
-                            : u.role}
+                          {u.accountStatus === 'Pending Approval' || u.accountStatus === 'Pending Verification' ? (
+                            'ยังไม่กำหนด (รอ Approve)'
+                          ) : (
+                            <div>
+                              <div>{u.role}</div>
+                              {isPrimarySuperAdminTarget(u.email) && (
+                                <span className="mt-0.5 inline-block rounded border border-[#0F2942]/30 bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-[#0F2942]">
+                                  Primary Super Admin
+                                </span>
+                              )}
+                            </div>
+                          )}
                         </td>
                         <td className="max-w-xs px-4 py-3 text-[11px] text-slate-600">
                           {u.requestNote && <p>คำขอ: {u.requestNote}</p>}
@@ -519,7 +566,12 @@ export function UserApprovalCenterView({
                           type="radio"
                           name="assign-role"
                           checked={selectedRole === r}
-                          onChange={() => setSelectedRole(r)}
+                          onChange={() => {
+                            setSelectedRole(r);
+                            if (r !== 'Approver') {
+                              setApproverMachineStatusPerm(false);
+                            }
+                          }}
                           className="mt-0.5"
                         />
                         <div>
@@ -529,6 +581,24 @@ export function UserApprovalCenterView({
                       </label>
                     ))}
                   </div>
+                  {selectedRole === 'Approver' && (
+                    <label className="mt-2 flex cursor-pointer items-start gap-2.5 rounded-lg border border-slate-200 bg-slate-50 p-3">
+                      <input
+                        type="checkbox"
+                        checked={approverMachineStatusPerm}
+                        onChange={(e) => setApproverMachineStatusPerm(e.target.checked)}
+                        className="mt-0.5"
+                      />
+                      <div>
+                        <p className="font-semibold text-slate-900">
+                          อนุญาตให้เปลี่ยนสถานะเครื่องจักร (Phase 2 Machine Status)
+                        </p>
+                        <p className="text-[11px] text-slate-600">
+                          ค่าเริ่มต้นปิดไว้เพื่อความปลอดภัย (เปิดเฉพาะกรณีผู้บริหาร/Approver ได้รับมอบหมายให้ปรับสถานะเครื่องจักร)
+                        </p>
+                      </div>
+                    </label>
+                  )}
                 </div>
               )}
 
@@ -548,6 +618,7 @@ export function UserApprovalCenterView({
                   หมายเหตุ / เหตุผลประกอบ (บันทึกใน Audit Log){' '}
                   {(modalAction.action === 'reject' ||
                     modalAction.action === 'suspend' ||
+                    modalRequiresPrimaryMfa ||
                     (modalAction.action === 'change_role' && selectedRole === 'Super Admin')) && (
                     <span className="text-red-600">*</span>
                   )}
@@ -560,6 +631,28 @@ export function UserApprovalCenterView({
                   className="mt-1.5 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900"
                 />
               </div>
+
+              {modalRequiresPrimaryMfa && (
+                <div className="space-y-2 rounded-lg border border-amber-300 bg-amber-50 p-3.5">
+                  <p className="font-semibold text-amber-950">
+                    การคุ้มครองบัญชี Super Admin หลัก (Additional MFA Confirmation Required)
+                  </p>
+                  <p className="text-[11px] leading-relaxed text-amber-900">
+                    บัญชีเป้าหมายนี้เป็น Primary Super Admin ของระบบ กรุณายืนยันรหัส OTP 6 หลักจากแอป Authenticator ของท่านก่อนดำเนินการ
+                  </p>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={6}
+                    value={confirmMfaCode}
+                    onChange={(e) =>
+                      setConfirmMfaCode(e.target.value.replace(/\D/g, '').slice(0, 6))
+                    }
+                    placeholder="กรอกรหัส MFA 6 หลัก"
+                    className="w-full rounded-lg border border-amber-300 bg-white px-3 py-2 text-center font-mono text-sm font-bold tracking-[0.25em] text-[#0F2942] tabular-nums"
+                  />
+                </div>
+              )}
             </div>
 
             <div className="flex items-center justify-end gap-2.5 border-t border-slate-100 px-6 py-4">

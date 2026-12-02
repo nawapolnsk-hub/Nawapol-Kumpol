@@ -9,6 +9,18 @@ export type TransactionStatus =
   | 'Revision Required'
   | 'Deleted';
 
+export type RiskControlReviewStatus = 'Approved' | 'Pending' | 'Not Approved';
+
+export interface RiskControlStatusHistoryEntry {
+  rhpContractId: string;
+  oldStatus: RiskControlReviewStatus | 'New';
+  newStatus: RiskControlReviewStatus;
+  remarks: string;
+  reviewedAt: string;
+  reviewedBy: string;
+  reviewedByName?: string;
+}
+
 export type DownPaymentMode = 'percentage' | 'amount';
 
 export type UserRole = 'Super Admin' | 'Risk Control' | 'Approver' | 'Viewer';
@@ -104,6 +116,12 @@ export interface RhpTransaction {
   deletedBy?: string;
   deletionReason?: string;
   previousStatus?: 'Draft' | 'Approved';
+  riskControlStatus?: RiskControlReviewStatus;
+  riskControlRemarks?: string;
+  riskControlReviewedAt?: string;
+  riskControlReviewedBy?: string;
+  riskControlReviewedByName?: string;
+  riskControlHistory?: RiskControlStatusHistoryEntry[];
 }
 
 export interface AuditLogEntry {
@@ -135,6 +153,7 @@ export interface UserPermissionEntry {
   canOverrideAr: boolean;
   canApprove: boolean;
   canDelete?: boolean;
+  canUpdateMachineStatus?: boolean;
   disabled?: boolean;
   displayName?: string;
 }
@@ -190,6 +209,7 @@ export type AuthErrorCode =
   | 'INSUFFICIENT_PERMISSION'
   | 'SHEETS_API_UNAVAILABLE'
   | 'DUPLICATE_CONTRACT_ID'
+  | 'DUPLICATE_MACHINE_SERIAL'
   | 'NETWORK_ERROR'
   | 'UNKNOWN_ERROR';
 
@@ -218,3 +238,190 @@ export const ALL_USER_ROLES: UserRole[] = [
   'Approver',
   'Viewer',
 ];
+
+export const ALL_RISK_CONTROL_STATUSES: RiskControlReviewStatus[] = [
+  'Approved',
+  'Pending',
+  'Not Approved',
+];
+
+// ============================================================================
+// Phase 2: Machine Tracking & Repossession Management Types
+// ============================================================================
+
+export type MachineIntakeType =
+  | 'Repossessed due to Payment Default'
+  | 'Voluntary Return by Customer';
+
+export type MachineCondition =
+  | 'Normal'
+  | 'Minor Damage'
+  | 'Major Damage'
+  | 'Pending Inspection';
+
+export type MachineStatus =
+  | 'Received'
+  | 'In Storage'
+  | 'Under Inspection'
+  | 'Redemption Processing'
+  | 'Redeemed / Released'
+  | 'Other Disposition';
+
+export type RhpLinkStatus =
+  | 'Not Linked'
+  | 'Pending Confirmation'
+  | 'Linked';
+
+export interface MachineRecord {
+  machineRecordId: string;
+  machineSerialNumber: string;
+  machineModel: string;
+  brand: string;
+  originalContractNumber: string;
+  customerId: string;
+  customerName: string;
+  currentProvince: string;
+  currentBranch: string;
+  currentMachineStatus: MachineStatus;
+  currentRhpLinkStatus: RhpLinkStatus;
+  latestIntakeType: MachineIntakeType;
+  latestDateReceived: string;
+  latestCondition: MachineCondition;
+  intakeCount: number;
+  duplicateOverride?: boolean;
+  duplicateOverrideReason?: string;
+  remarks: string;
+  createdAt: string;
+  createdBy: string;
+  updatedAt: string;
+  updatedBy: string;
+}
+
+export interface MachineReturnHistoryEntry {
+  intakeId: string;
+  machineRecordId: string;
+  machineSerialNumber: string;
+  customerId: string;
+  customerName: string;
+  originalContractNumber: string;
+  intakeType: MachineIntakeType;
+  actualDateReceived: string;
+  receivedBy: string;
+  machineCondition: MachineCondition;
+  province: string;
+  branch: string;
+  remarks: string;
+  isRepeatReturn: boolean;
+  createdAt: string;
+  createdBy: string;
+}
+
+export interface MachineLocationHistoryEntry {
+  movementId: string;
+  machineRecordId: string;
+  machineSerialNumber: string;
+  fromProvince: string;
+  fromBranch: string;
+  toProvince: string;
+  toBranch: string;
+  movedAt: string;
+  movementReason: string;
+  movedBy: string;
+  receivedBy: string;
+  remarks: string;
+  correctionOfMovementId?: string;
+  createdAt: string;
+  createdBy: string;
+}
+
+export interface MachineRhpLinkEntry {
+  linkId: string;
+  machineRecordId: string;
+  machineSerialNumber: string;
+  rhpContractId: string;
+  originalContractNumber: string;
+  customerId: string;
+  customerName: string;
+  rhpReviewStatusSnapshot: RiskControlReviewStatus;
+  linkStatus: 'Pending Confirmation' | 'Linked' | 'Unlinked';
+  confirmedBy: string;
+  confirmedAt: string;
+  remarks: string;
+  createdAt: string;
+  createdBy: string;
+  updatedAt: string;
+  updatedBy: string;
+}
+
+export interface MachineStatusHistoryEntry {
+  statusHistoryId: string;
+  machineRecordId: string;
+  machineSerialNumber: string;
+  oldStatus: MachineStatus | 'New';
+  newStatus: MachineStatus;
+  reason: string;
+  changedAt: string;
+  changedBy: string;
+  changedByRole: UserRole | string;
+}
+
+export interface BranchMasterEntry {
+  branchId: string;
+  province: string;
+  branchName: string;
+  active: boolean;
+  createdAt: string;
+  createdBy: string;
+  updatedAt: string;
+  updatedBy: string;
+}
+
+export interface RhpCandidateContractMatch {
+  rhpContractId: string;
+  originalContractNumber: string;
+  customerId: string;
+  customerName: string;
+  machineSerialNumber: string;
+  transactionDate: string;
+  transactionStatus: TransactionStatus;
+  riskControlStatus: RiskControlReviewStatus;
+  matchedBy: Array<'customerId' | 'machineSerialNumber' | 'originalContractNumber'>;
+}
+
+export interface MachineTrackingSnapshot {
+  records: MachineRecord[];
+  returnHistory: MachineReturnHistoryEntry[];
+  locationHistory: MachineLocationHistoryEntry[];
+  rhpLinks: MachineRhpLinkEntry[];
+  statusHistory: MachineStatusHistoryEntry[];
+  branches: BranchMasterEntry[];
+  runningNumbers: Record<string, number>;
+}
+
+export const ALL_MACHINE_INTAKE_TYPES: MachineIntakeType[] = [
+  'Repossessed due to Payment Default',
+  'Voluntary Return by Customer',
+];
+
+export const ALL_MACHINE_CONDITIONS: MachineCondition[] = [
+  'Normal',
+  'Minor Damage',
+  'Major Damage',
+  'Pending Inspection',
+];
+
+export const ALL_MACHINE_STATUSES: MachineStatus[] = [
+  'Received',
+  'In Storage',
+  'Under Inspection',
+  'Redemption Processing',
+  'Redeemed / Released',
+  'Other Disposition',
+];
+
+export const ALL_RHP_LINK_STATUSES: RhpLinkStatus[] = [
+  'Not Linked',
+  'Pending Confirmation',
+  'Linked',
+];
+

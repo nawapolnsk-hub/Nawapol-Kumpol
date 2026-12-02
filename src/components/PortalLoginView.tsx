@@ -16,6 +16,7 @@ interface PortalLoginViewProps {
   companyLogoDataUrl?: string | null;
   companyName?: string;
   initialSetupRequired?: boolean;
+  initialAdminEmailConfigured?: boolean;
   authLoading: boolean;
   authError: string | null;
   onGoogleSignIn: () => Promise<void>;
@@ -41,6 +42,7 @@ export function PortalLoginView({
   companyLogoDataUrl,
   companyName,
   initialSetupRequired = false,
+  initialAdminEmailConfigured = false,
   authLoading,
   authError,
   onGoogleSignIn,
@@ -545,12 +547,16 @@ export function PortalLoginView({
                   <div className="rounded-lg border border-amber-300 bg-amber-50 p-4">
                     <div className="flex items-start gap-2.5">
                       <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-800" />
-                      <div className="space-y-1 text-xs">
+                      <div className="space-y-1.5 text-xs">
                         <p className="font-bold text-amber-950">
-                          Initial Super Admin Setup (ใช้งานได้เพียงครั้งเดียว)
+                          Initial System Owner Access (ไม่ต้องใช้ Setup Token)
                         </p>
                         <p className="leading-relaxed text-amber-900">
-                          ระบบตรวจพบว่ายังไม่มี Super Admin หลักในระบบ กรุณายืนยันตัวตนด้วยบัญชีของคุณก่อน (เข้าสู่ระบบด้วย Google หรือสมัครด้วย Email แล้วกดยืนยันลิงก์ในกล่องจดหมาย) จากนั้นระบบจะแสดงช่องกรอก One-Time Setup Token ที่ได้จาก Backend Console เพื่อแต่งตั้ง Super Admin คนแรก และปิดหน้าจอนี้ถาวรทันที
+                          เจ้าของระบบที่ใช้อีเมลผู้ดูแลระบบหลัก (กำหนดใน Backend{' '}
+                          <code className="rounded bg-amber-100 px-1 font-mono text-[11px]">
+                            INITIAL_ADMIN_EMAIL
+                          </code>
+                          ) สามารถเข้าสู่ระบบด้วย Google หรืออีเมลที่ยืนยันแล้ว เพื่อผ่านขั้นตอน Pending Approval และเข้าสู่ Dashboard พร้อมตั้งค่า Super Admin หลักได้ทันที
                         </p>
                       </div>
                     </div>
@@ -559,20 +565,13 @@ export function PortalLoginView({
                   <div className="space-y-2.5">
                     <div className="flex items-center gap-2 text-xs font-semibold text-slate-800">
                       <KeyRound className="h-4 w-4 text-[#0F2942]" />
-                      <span>ขั้นตอนที่ 1: ยืนยันตัวตนบัญชีที่จะเป็น Super Admin หลัก</span>
+                      <span>เข้าสู่ระบบด้วยบัญชีเจ้าของระบบ</span>
                     </div>
                     <GoogleSignInButton
                       onClick={() => void onGoogleSignIn()}
                       disabled={authLoading}
-                      label="ยืนยันตัวตนด้วย Google เพื่อตั้งค่า Super Admin"
+                      label="Continue with Google เพื่อเข้าสู่ Dashboard"
                     />
-                    <button
-                      type="button"
-                      onClick={() => handleTabSwitch('register')}
-                      className="w-full rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50"
-                    >
-                      หรือสมัครด้วย Email / Password ก่อนรับ Token
-                    </button>
                   </div>
                 </div>
               )}

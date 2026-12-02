@@ -112,7 +112,7 @@ export class SheetsApiError extends Error {
   }
 }
 
-async function sheetsFetch<T>(url: string, accessToken: string, init?: RequestInit): Promise<T> {
+export async function sheetsFetch<T>(url: string, accessToken: string, init?: RequestInit): Promise<T> {
   let res: Response;
   try {
     res = await fetch(url, {

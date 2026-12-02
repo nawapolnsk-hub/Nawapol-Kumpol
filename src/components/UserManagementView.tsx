@@ -75,6 +75,7 @@ export function UserManagementView({
         canOverrideAr: caps.canOverrideAr,
         canApprove: caps.canApprove,
         canDelete: caps.canDelete,
+        canUpdateMachineStatus: caps.canUpdateMachineStatus,
         disabled: false,
       },
     ]);
@@ -215,6 +216,7 @@ export function UserManagementView({
                 <th className="px-3 py-3 text-center font-semibold">ปรับแก้ AR</th>
                 <th className="px-3 py-3 text-center font-semibold">อนุมัติสัญญา</th>
                 <th className="px-3 py-3 text-center font-semibold">ลบรายการ</th>
+                <th className="px-3 py-3 text-center font-semibold">สถานะเครื่องจักร</th>
                 <th className="px-3 py-3 text-center font-semibold">ระงับสิทธิ์</th>
                 <th className="px-3 py-3 text-right font-semibold">จัดการ</th>
               </tr>
@@ -273,6 +275,7 @@ export function UserManagementView({
                                     canOverrideAr: caps.canOverrideAr,
                                     canApprove: caps.canApprove,
                                     canDelete: caps.canDelete,
+                                    canUpdateMachineStatus: caps.canUpdateMachineStatus,
                                   }
                                 : item
                             )
@@ -318,6 +321,33 @@ export function UserManagementView({
                           setDraftUsers((prev) =>
                             prev.map((item, i) =>
                               i === idx ? { ...item, canDelete: e.target.checked } : item
+                            )
+                          )
+                        }
+                      />
+                    </td>
+                    <td className="px-3 py-2.5 text-center">
+                      <input
+                        type="checkbox"
+                        checked={
+                          u.role === 'Super Admin' || u.role === 'Risk Control'
+                            ? true
+                            : u.role === 'Viewer'
+                              ? false
+                              : Boolean(u.canUpdateMachineStatus)
+                        }
+                        disabled={u.role !== 'Approver'}
+                        title={
+                          u.role === 'Approver'
+                            ? 'เปิด/ปิดสิทธิ์ให้ Approver เปลี่ยนสถานะเครื่องจักร (Phase 2)'
+                            : 'สิทธิ์ตามบทบาทหลัก'
+                        }
+                        onChange={(e) =>
+                          setDraftUsers((prev) =>
+                            prev.map((item, i) =>
+                              i === idx
+                                ? { ...item, canUpdateMachineStatus: e.target.checked }
+                                : item
                             )
                           )
                         }

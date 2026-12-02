@@ -2,6 +2,8 @@ import type {
   AccountStatus,
   AuditLogEntry,
   RhpTransaction,
+  RiskControlReviewStatus,
+  RiskControlStatusHistoryEntry,
   UserPermissionEntry,
   UserRole,
 } from '../types/rhp.ts';
@@ -19,6 +21,12 @@ export interface ResolvedUserPermissions {
   canManageUsers: boolean;
   canManageSettings: boolean;
   canExportPdf: boolean;
+  canRegisterMachine: boolean;
+  canEditMachine: boolean;
+  canConfirmRhpLink: boolean;
+  canMoveMachine: boolean;
+  canUpdateMachineStatus: boolean;
+  canOverrideDuplicateMachine: boolean;
   mfaRequired: boolean;
   disabled?: boolean;
 }
@@ -68,6 +76,12 @@ export function getDefaultRoleCapabilities(role: UserRole): {
   canManageUsers: boolean;
   canManageSettings: boolean;
   canExportPdf: boolean;
+  canRegisterMachine: boolean;
+  canEditMachine: boolean;
+  canConfirmRhpLink: boolean;
+  canMoveMachine: boolean;
+  canUpdateMachineStatus: boolean;
+  canOverrideDuplicateMachine: boolean;
   mfaRequired: boolean;
 } {
   switch (role) {
@@ -81,6 +95,12 @@ export function getDefaultRoleCapabilities(role: UserRole): {
         canManageUsers: true,
         canManageSettings: true,
         canExportPdf: true,
+        canRegisterMachine: true,
+        canEditMachine: true,
+        canConfirmRhpLink: true,
+        canMoveMachine: true,
+        canUpdateMachineStatus: true,
+        canOverrideDuplicateMachine: true,
         mfaRequired: true,
       };
     case 'Approver':
@@ -93,6 +113,12 @@ export function getDefaultRoleCapabilities(role: UserRole): {
         canManageUsers: false,
         canManageSettings: false,
         canExportPdf: true,
+        canRegisterMachine: false,
+        canEditMachine: false,
+        canConfirmRhpLink: false,
+        canMoveMachine: false,
+        canUpdateMachineStatus: false, // Must be explicitly enabled per user by Super Admin
+        canOverrideDuplicateMachine: false,
         mfaRequired: true,
       };
     case 'Risk Control':
@@ -105,6 +131,12 @@ export function getDefaultRoleCapabilities(role: UserRole): {
         canManageUsers: false,
         canManageSettings: false,
         canExportPdf: true,
+        canRegisterMachine: true,
+        canEditMachine: true,
+        canConfirmRhpLink: true,
+        canMoveMachine: true,
+        canUpdateMachineStatus: true,
+        canOverrideDuplicateMachine: false,
         mfaRequired: false,
       };
     case 'Viewer':
@@ -118,6 +150,12 @@ export function getDefaultRoleCapabilities(role: UserRole): {
         canManageUsers: false,
         canManageSettings: false,
         canExportPdf: true,
+        canRegisterMachine: false,
+        canEditMachine: false,
+        canConfirmRhpLink: false,
+        canMoveMachine: false,
+        canUpdateMachineStatus: false,
+        canOverrideDuplicateMachine: false,
         mfaRequired: false,
       };
   }
@@ -161,6 +199,12 @@ export function normalizeUserEntry(raw: Partial<UserPermissionEntry>): UserPermi
         : role === 'Viewer'
           ? false
           : Boolean(raw.canDelete ?? defaults.canDelete),
+    canUpdateMachineStatus:
+      role === 'Super Admin' || role === 'Risk Control'
+        ? true
+        : role === 'Approver'
+          ? Boolean(raw.canUpdateMachineStatus)
+          : false,
     disabled: accountStatus === 'Suspended' || Boolean(raw.disabled),
     displayName: raw.displayName || email,
   };
@@ -186,6 +230,12 @@ export function resolvePermissionsFromRegistry(
       canManageUsers: false,
       canManageSettings: false,
       canExportPdf: false,
+      canRegisterMachine: false,
+      canEditMachine: false,
+      canConfirmRhpLink: false,
+      canMoveMachine: false,
+      canUpdateMachineStatus: false,
+      canOverrideDuplicateMachine: false,
       mfaRequired: false,
       disabled: true,
     };
@@ -208,6 +258,15 @@ export function resolvePermissionsFromRegistry(
     canManageUsers: isApproved && defaults.canManageUsers,
     canManageSettings: isApproved && defaults.canManageSettings,
     canExportPdf: isApproved && defaults.canExportPdf,
+    canRegisterMachine: isApproved && defaults.canRegisterMachine,
+    canEditMachine: isApproved && defaults.canEditMachine,
+    canConfirmRhpLink: isApproved && defaults.canConfirmRhpLink,
+    canMoveMachine: isApproved && defaults.canMoveMachine,
+    canUpdateMachineStatus:
+      isApproved &&
+      (defaults.canUpdateMachineStatus ||
+        (found.role === 'Approver' && Boolean(found.canUpdateMachineStatus))),
+    canOverrideDuplicateMachine: isApproved && defaults.canOverrideDuplicateMachine,
     mfaRequired: defaults.mfaRequired,
     disabled: found.accountStatus === 'Suspended' || Boolean(found.disabled),
   };
@@ -335,3 +394,77 @@ export function buildRestoreTransition(params: {
 
   return { restoredTx, auditEntries };
 }
+
+export function normalizeRiskControlStatus(raw: unknown): RiskControlReviewStatus {
+  const s = String(raw || '').trim();
+  if (s === 'Approved') return 'Approved';
+  if (s === 'Not Approved') return 'Not Approved';
+  return 'Pending';
+}
+
+export function canUserUpdateRiskControlStatus(
+  permsOrRole: Pick<ResolvedUserPermissions, 'role'> | UserRole | null | undefined
+): boolean {
+  const role = typeof permsOrRole === 'string' ? permsOrRole : permsOrRole?.role;
+  return role === 'Super Admin' || role === 'Risk Control';
+}
+
+export const RISK_CONTROL_STATUS_META: Record<
+  RiskControlReviewStatus,
+  {
+    code: RiskControlReviewStatus;
+    upperLabel: string;
+    thaiLabel: string;
+    shortThai: string;
+    description: string;
+    sampleRemark: string;
+  }
+> = {
+  Approved: {
+    code: 'Approved',
+    upperLabel: 'APPROVED',
+    thaiLabel: 'ผ่านการพิจารณาโดยฝ่าย Risk Control',
+    shortThai: 'ผ่านการพิจารณา',
+    description: 'ใช้เมื่อรายการปรับโครงสร้างหนี้ผ่านการพิจารณาตามเงื่อนไขที่เสนอ',
+    sampleRemark: 'ผ่านการพิจารณาตามเงื่อนไขที่เสนอ',
+  },
+  Pending: {
+    code: 'Pending',
+    upperLabel: 'PENDING',
+    thaiLabel: 'อยู่ระหว่างการตรวจสอบหรือพิจารณา',
+    shortThai: 'อยู่ระหว่างพิจารณา',
+    description: 'ใช้เมื่อยังต้องตรวจสอบข้อมูล เอกสาร หรือเงื่อนไขเพิ่มเติม ยังไม่มีข้อสรุปสุดท้าย',
+    sampleRemark: 'อยู่ระหว่างตรวจสอบเอกสารและข้อมูลประกอบเพิ่มเติม',
+  },
+  'Not Approved': {
+    code: 'Not Approved',
+    upperLabel: 'NOT APPROVED',
+    thaiLabel: 'ไม่ผ่านการพิจารณาโดยฝ่าย Risk Control',
+    shortThai: 'ไม่ผ่านการพิจารณา',
+    description: 'ใช้เมื่อพิจารณาแล้วไม่สามารถดำเนินการตามข้อเสนอหรือเงื่อนไขดังกล่าวได้',
+    sampleRemark: 'ไม่ผ่านการพิจารณา เนื่องจากเงื่อนไขการชำระเงินไม่เป็นไปตามเกณฑ์ที่กำหนด',
+  },
+};
+
+export function extractRiskControlHistoryFromAuditLogs(
+  contractId: string,
+  auditLogs: AuditLogEntry[]
+): RiskControlStatusHistoryEntry[] {
+  return auditLogs
+    .filter(
+      (log) =>
+        log.targetContractId === contractId && log.fieldChanged === 'Risk Control Review Status'
+    )
+    .map((log) => ({
+      rhpContractId: contractId,
+      oldStatus:
+        log.oldValue === 'New'
+          ? ('New' as const)
+          : normalizeRiskControlStatus(log.oldValue),
+      newStatus: normalizeRiskControlStatus(log.newValue),
+      remarks: log.reason === '-' ? '' : log.reason || '',
+      reviewedAt: log.timestamp,
+      reviewedBy: log.actor,
+    }));
+}
+

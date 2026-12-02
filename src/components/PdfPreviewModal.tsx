@@ -3,6 +3,7 @@ import { Download, FileText, Printer, RefreshCw, X } from 'lucide-react';
 import { apiClient } from '../services/apiClient.ts';
 import type { AmortizationRow, RhpTransaction, SignatureNames } from '../types/rhp.ts';
 import { buildPdfFilename, formatBangkokDate } from '../utils/rhpCalculator.ts';
+import { normalizeRiskControlStatus, RISK_CONTROL_STATUS_META } from '../utils/transactionLifecycle.ts';
 
 interface PdfPreviewModalProps {
   open: boolean;
@@ -93,10 +94,20 @@ export function PdfPreviewModal({ open, transaction, schedule, onClose }: PdfPre
       });
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, transaction?.rhpContractId, transaction?.transactionStatus]);
+  }, [
+    open,
+    transaction?.rhpContractId,
+    transaction?.transactionStatus,
+    transaction?.riskControlStatus,
+    transaction?.riskControlRemarks,
+    transaction?.riskControlReviewedAt,
+    transaction?.lastUpdated,
+  ]);
 
   if (!open || !transaction) return null;
 
+  const rcStatus = normalizeRiskControlStatus(transaction.riskControlStatus);
+  const rcMeta = RISK_CONTROL_STATUS_META[rcStatus];
   const targetFilename =
     filename || buildPdfFilename(transaction.rhpContractId, transaction.transactionDate);
 
@@ -143,12 +154,20 @@ export function PdfPreviewModal({ open, transaction, schedule, onClose }: PdfPre
                 </span>
                 <span
                   className={
-                    transaction.transactionStatus === 'Approved'
+                    rcStatus === 'Approved'
                       ? 'font-semibold text-emerald-700'
-                      : 'font-semibold text-amber-700'
+                      : rcStatus === 'Not Approved'
+                        ? 'font-semibold text-red-700'
+                        : 'font-semibold text-amber-700'
                   }
                 >
-                  สถานะ (Status): {transaction.transactionStatus === 'Approved' ? 'Approved (อนุมัติแล้ว)' : 'Draft (ร่างเอกสาร)'}
+                  Risk Control: {rcMeta.upperLabel} ({rcMeta.thaiLabel})
+                </span>
+                <span className="mx-2" aria-hidden="true">
+                  ·
+                </span>
+                <span className="text-slate-600">
+                  สถานะเอกสาร: {transaction.transactionStatus}
                 </span>
               </p>
             </div>

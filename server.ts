@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import crypto from 'crypto';
 import fs from 'fs';
 import os from 'os';
@@ -35,6 +36,8 @@ import {
   type InstallmentPeriod,
   type InterestMethod,
   type RhpTransaction,
+  type RiskControlReviewStatus,
+  type RiskControlStatusHistoryEntry,
   type SheetsAuthMode,
   type SignatureNames,
   type SystemConfig,
@@ -58,12 +61,39 @@ import {
 import {
   buildRestoreTransition,
   buildSoftDeleteTransition,
+  canUserUpdateRiskControlStatus,
+  extractRiskControlHistoryFromAuditLogs,
   getDefaultRoleCapabilities,
   LifecycleRuleError,
+  normalizeRiskControlStatus,
   normalizeUserEntry,
   normalizeUserRole,
   resolvePermissionsFromRegistry,
 } from './src/utils/transactionLifecycle.ts';
+import type { MachineTrackingSnapshot } from './src/types/rhp.ts';
+import {
+  buildInitialBranchSeedEntries,
+  findRhpContractCandidates,
+  normalizeSerialKey,
+} from './src/utils/machineTracking.ts';
+import {
+  applyMachineDeltaToSheetsWithRollback,
+  ensureMachineWorksheetsAndHeaders,
+  readMachineTrackingFromSheets,
+  syncFullMachineSnapshotToSheets,
+} from './src/server/machineSheetsService.ts';
+import {
+  addBranchMasterInSnapshot,
+  changeMachineStatusInSnapshot,
+  DuplicateMachineSerialError,
+  ensureSeededBranches,
+  manageMachineRhpLinkInSnapshot,
+  moveMachineLocationInSnapshot,
+  registerMachineIntakeInSnapshot,
+  updateMachineMetadataInSnapshot,
+  type MachineActorContext,
+  type RegisterMachineInput,
+} from './src/server/machineTrackingService.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 
@@ -86,6 +116,8 @@ function resolveWritableDataDir(): string {
 
 const DATA_DIR = resolveWritableDataDir();
 const STATE_FILE = path.join(DATA_DIR, 'server-state.json');
+const LEGACY_SETUP_TOKEN_FILE = path.join(DATA_DIR, '.initial-setup-token');
+const BOOTSTRAP_MFA_GRACE_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours for initial Google Sign-In bootstrap session
 
 interface FirebaseConfigFile {
   projectId: string;
@@ -105,6 +137,15 @@ function loadFirebaseProjectConfig(): FirebaseConfigFile {
 const FIREBASE_CONFIG = loadFirebaseProjectConfig();
 const OAUTH_STATE_SIGNING_KEY = crypto.randomBytes(32);
 
+interface RiskControlReviewRecord {
+  currentStatus: RiskControlReviewStatus;
+  remarks: string;
+  reviewedAt: string;
+  reviewedBy: string;
+  reviewedByName?: string;
+  history: RiskControlStatusHistoryEntry[];
+}
+
 interface ServerState {
   spreadsheetId: string | null;
   spreadsheetUrl: string | null;
@@ -112,8 +153,11 @@ interface ServerState {
   runningNumbers: Record<string, number>;
   reservedContractIds: string[];
   initialSetupCompleted: boolean;
-  initialSetupTokenHash: string | null;
+  primarySuperAdminEmail: string | null;
+  bootstrapMfaGraceSessions: Record<string, number>;
   securityAuditLogs: AuditLogEntry[];
+  riskControlReviews: Record<string, RiskControlReviewRecord>;
+  machineTracking: MachineTrackingSnapshot;
   config: SystemConfig;
 }
 
@@ -135,12 +179,35 @@ function ensureDataDir(): void {
   }
 }
 
-function hashSetupToken(token: string): string {
-  return crypto.createHash('sha256').update(token.trim(), 'utf8').digest('hex');
+function removeLegacySetupTokenFile(): void {
+  try {
+    if (fs.existsSync(LEGACY_SETUP_TOKEN_FILE)) {
+      fs.unlinkSync(LEGACY_SETUP_TOKEN_FILE);
+    }
+  } catch {
+    // ignore cleanup failure
+  }
+}
+
+const DEFAULT_INITIAL_SYSTEM_OWNER_EMAIL = 'nawapol.nsk@gmail.com';
+
+function getConfiguredInitialAdminEmail(): string {
+  const raw = String(process.env.INITIAL_ADMIN_EMAIL || DEFAULT_INITIAL_SYSTEM_OWNER_EMAIL)
+    .trim()
+    .toLowerCase();
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(raw) ? raw : DEFAULT_INITIAL_SYSTEM_OWNER_EMAIL;
+}
+
+function timingSafeEqualStrings(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
 }
 
 function loadServerState(): ServerState {
   ensureDataDir();
+  removeLegacySetupTokenFile();
   if (fs.existsSync(STATE_FILE)) {
     try {
       const raw = fs.readFileSync(STATE_FILE, 'utf8');
@@ -148,9 +215,10 @@ function loadServerState(): ServerState {
       const normalizedUsers = Array.isArray(parsed.config?.authorizedUsers)
         ? parsed.config!.authorizedUsers.map((u) => normalizeUserEntry(u))
         : [];
-      const hasActiveSuperAdmin = normalizedUsers.some(
+      const firstActiveSuperAdmin = normalizedUsers.find(
         (u) => u.role === 'Super Admin' && u.accountStatus === 'Approved' && !u.disabled
       );
+      const hasActiveSuperAdmin = Boolean(firstActiveSuperAdmin);
 
       return {
         spreadsheetId: parsed.spreadsheetId ?? null,
@@ -159,8 +227,41 @@ function loadServerState(): ServerState {
         runningNumbers: parsed.runningNumbers || {},
         reservedContractIds: Array.isArray(parsed.reservedContractIds) ? parsed.reservedContractIds : [],
         initialSetupCompleted: Boolean(parsed.initialSetupCompleted) || hasActiveSuperAdmin,
-        initialSetupTokenHash: parsed.initialSetupTokenHash ?? null,
+        primarySuperAdminEmail:
+          parsed.primarySuperAdminEmail ||
+          (firstActiveSuperAdmin ? firstActiveSuperAdmin.email.trim().toLowerCase() : null),
+        bootstrapMfaGraceSessions:
+          parsed.bootstrapMfaGraceSessions && typeof parsed.bootstrapMfaGraceSessions === 'object'
+            ? parsed.bootstrapMfaGraceSessions
+            : {},
         securityAuditLogs: Array.isArray(parsed.securityAuditLogs) ? parsed.securityAuditLogs : [],
+        riskControlReviews:
+          parsed.riskControlReviews && typeof parsed.riskControlReviews === 'object'
+            ? parsed.riskControlReviews
+            : {},
+        machineTracking: {
+          records: Array.isArray(parsed.machineTracking?.records)
+            ? parsed.machineTracking!.records
+            : [],
+          returnHistory: Array.isArray(parsed.machineTracking?.returnHistory)
+            ? parsed.machineTracking!.returnHistory
+            : [],
+          locationHistory: Array.isArray(parsed.machineTracking?.locationHistory)
+            ? parsed.machineTracking!.locationHistory
+            : [],
+          rhpLinks: Array.isArray(parsed.machineTracking?.rhpLinks)
+            ? parsed.machineTracking!.rhpLinks
+            : [],
+          statusHistory: Array.isArray(parsed.machineTracking?.statusHistory)
+            ? parsed.machineTracking!.statusHistory
+            : [],
+          branches:
+            Array.isArray(parsed.machineTracking?.branches) &&
+            parsed.machineTracking!.branches.length > 0
+              ? parsed.machineTracking!.branches
+              : buildInitialBranchSeedEntries(formatBangkokTimestamp(), 'SYSTEM'),
+          runningNumbers: parsed.machineTracking?.runningNumbers || {},
+        },
         config: {
           ...DEFAULT_CONFIG,
           ...(parsed.config || {}),
@@ -178,8 +279,19 @@ function loadServerState(): ServerState {
     runningNumbers: {},
     reservedContractIds: [],
     initialSetupCompleted: false,
-    initialSetupTokenHash: null,
+    primarySuperAdminEmail: null,
+    bootstrapMfaGraceSessions: {},
     securityAuditLogs: [],
+    riskControlReviews: {},
+    machineTracking: {
+      records: [],
+      returnHistory: [],
+      locationHistory: [],
+      rhpLinks: [],
+      statusHistory: [],
+      branches: buildInitialBranchSeedEntries(formatBangkokTimestamp(), 'SYSTEM'),
+      runningNumbers: {},
+    },
     config: { ...DEFAULT_CONFIG },
   };
 }
@@ -193,38 +305,145 @@ function saveServerState(state: ServerState): void {
 
 let serverState: ServerState = loadServerState();
 
-// Initialize single-use backend token for Initial Super Admin Setup if no Super Admin exists yet
-function ensureInitialSetupTokenReady(): void {
-  const hasActiveSuperAdmin = serverState.config.authorizedUsers.some(
-    (u) => u.role === 'Super Admin' && u.accountStatus === 'Approved' && !u.disabled
+function buildMergedRiskControlHistory(
+  contractId: string,
+  sheetAuditLogs: AuditLogEntry[] = []
+): RiskControlStatusHistoryEntry[] {
+  const stored = serverState.riskControlReviews[contractId]?.history || [];
+  const fromSheetAudit = extractRiskControlHistoryFromAuditLogs(contractId, sheetAuditLogs);
+  const fromSecurityAudit = extractRiskControlHistoryFromAuditLogs(
+    contractId,
+    serverState.securityAuditLogs
   );
 
-  if (hasActiveSuperAdmin || serverState.initialSetupCompleted) {
-    if (!serverState.initialSetupCompleted || serverState.initialSetupTokenHash !== null) {
+  const deduped = new Map<string, RiskControlStatusHistoryEntry>();
+  for (const item of [...stored, ...fromSheetAudit, ...fromSecurityAudit]) {
+    const key = `${item.reviewedAt}|${item.oldStatus}|${item.newStatus}|${item.reviewedBy}|${item.remarks}`;
+    if (!deduped.has(key)) {
+      deduped.set(key, item);
+    }
+  }
+
+  return Array.from(deduped.values()).sort((a, b) =>
+    b.reviewedAt.localeCompare(a.reviewedAt)
+  );
+}
+
+function hydrateTransactionWithRiskControl(
+  tx: RhpTransaction,
+  sheetAuditLogs: AuditLogEntry[] = []
+): RhpTransaction {
+  const record = serverState.riskControlReviews[tx.rhpContractId];
+  const history = buildMergedRiskControlHistory(tx.rhpContractId, sheetAuditLogs);
+  const latestHistory = history[0];
+
+  const riskControlStatus: RiskControlReviewStatus = record
+    ? normalizeRiskControlStatus(record.currentStatus)
+    : latestHistory
+      ? normalizeRiskControlStatus(latestHistory.newStatus)
+      : normalizeRiskControlStatus(tx.riskControlStatus);
+
+  const riskControlRemarks = record
+    ? record.remarks || ''
+    : latestHistory
+      ? latestHistory.remarks || ''
+      : tx.riskControlRemarks || '';
+
+  const riskControlReviewedAt =
+    record?.reviewedAt ||
+    latestHistory?.reviewedAt ||
+    tx.riskControlReviewedAt ||
+    tx.lastUpdated ||
+    tx.timestamp;
+
+  const riskControlReviewedBy =
+    record?.reviewedBy ||
+    latestHistory?.reviewedBy ||
+    tx.riskControlReviewedBy ||
+    tx.createdBy ||
+    '';
+
+  const riskControlReviewedByName =
+    record?.reviewedByName ||
+    latestHistory?.reviewedByName ||
+    tx.riskControlReviewedByName ||
+    '';
+
+  return {
+    ...tx,
+    riskControlStatus,
+    riskControlRemarks,
+    riskControlReviewedAt,
+    riskControlReviewedBy,
+    riskControlReviewedByName,
+    riskControlHistory: history,
+  };
+}
+
+function grantBootstrapMfaGrace(email: string, authTime: number): void {
+  const nowMs = Date.now();
+  const nextSessions: Record<string, number> = {};
+  for (const [key, exp] of Object.entries(serverState.bootstrapMfaGraceSessions || {})) {
+    if (exp > nowMs) {
+      nextSessions[key] = exp;
+    }
+  }
+  nextSessions[`${email.trim().toLowerCase()}:${authTime}`] = nowMs + BOOTSTRAP_MFA_GRACE_TTL_MS;
+  serverState.bootstrapMfaGraceSessions = nextSessions;
+}
+
+function hasBootstrapMfaGrace(email: string, authTime: number, mfaEnrolled: boolean): boolean {
+  if (mfaEnrolled) return false;
+  const key = `${email.trim().toLowerCase()}:${authTime}`;
+  const exp = serverState.bootstrapMfaGraceSessions?.[key] || 0;
+  return exp > Date.now();
+}
+
+function clearBootstrapMfaGrace(email: string): void {
+  const prefix = `${email.trim().toLowerCase()}:`;
+  const nextSessions: Record<string, number> = {};
+  let changed = false;
+  for (const [key, exp] of Object.entries(serverState.bootstrapMfaGraceSessions || {})) {
+    if (key.startsWith(prefix) || exp <= Date.now()) {
+      changed = true;
+      continue;
+    }
+    nextSessions[key] = exp;
+  }
+  if (changed) {
+    serverState.bootstrapMfaGraceSessions = nextSessions;
+    saveServerState(serverState);
+  }
+}
+
+function ensureInitialSetupStateSynced(): void {
+  const firstActiveSuperAdmin = serverState.config.authorizedUsers.find(
+    (u) => u.role === 'Super Admin' && u.accountStatus === 'Approved' && !u.disabled
+  );
+  if (firstActiveSuperAdmin) {
+    if (!serverState.initialSetupCompleted || !serverState.primarySuperAdminEmail) {
       serverState.initialSetupCompleted = true;
-      serverState.initialSetupTokenHash = null;
+      serverState.primarySuperAdminEmail =
+        serverState.primarySuperAdminEmail ||
+        firstActiveSuperAdmin.email.trim().toLowerCase();
       saveServerState(serverState);
     }
     return;
   }
 
-  const envToken = String(process.env.INITIAL_ADMIN_SETUP_TOKEN || '').trim();
-  if (envToken) {
-    serverState.initialSetupTokenHash = hashSetupToken(envToken);
-    saveServerState(serverState);
-    console.info('[MAX SANY RHP PORTAL] Initial Super Admin Setup is active using INITIAL_ADMIN_SETUP_TOKEN from environment.');
-    return;
+  const configuredEmail = getConfiguredInitialAdminEmail();
+  if (configuredEmail) {
+    console.info(
+      '[MAX SANY RHP PORTAL] Initial Super Admin Setup pending Google Sign-In verification against INITIAL_ADMIN_EMAIL.'
+    );
+  } else {
+    console.warn(
+      '[MAX SANY RHP PORTAL] Initial Super Admin Setup pending: INITIAL_ADMIN_EMAIL is not configured in server environment.'
+    );
   }
-
-  const generatedToken = crypto.randomBytes(18).toString('base64url');
-  serverState.initialSetupTokenHash = hashSetupToken(generatedToken);
-  saveServerState(serverState);
-  console.info(
-    `[MAX SANY RHP PORTAL] One-Time Initial Super Admin Setup Token: ${generatedToken}`
-  );
 }
 
-ensureInitialSetupTokenReady();
+ensureInitialSetupStateSynced();
 
 // Strict in-process async mutex queue for atomic contract ID reservation & writes
 let lockChain: Promise<void> = Promise.resolve();
@@ -258,9 +477,16 @@ interface PortalUser {
   canManageUsers: boolean;
   canManageSettings: boolean;
   canExportPdf: boolean;
+  canRegisterMachine: boolean;
+  canEditMachine: boolean;
+  canConfirmRhpLink: boolean;
+  canMoveMachine: boolean;
+  canUpdateMachineStatus: boolean;
+  canOverrideDuplicateMachine: boolean;
   mfaRequired: boolean;
   mfaEnrolled: boolean;
   mfaVerified: boolean;
+  isInitialSystemOwnerBootstrap?: boolean;
   disabled: boolean;
 }
 
@@ -392,6 +618,44 @@ async function requirePortalAuth(
       return;
     }
 
+    const initialOwnerBootstrap = isInitialSystemOwnerBootstrapEligible(claims);
+    if (initialOwnerBootstrap) {
+      const matchedEntry = serverState.config.authorizedUsers.find(
+        (u) => u.email.trim().toLowerCase() === claims.email
+      );
+      const superCaps = getDefaultRoleCapabilities('Super Admin');
+      req.portalUser = {
+        uid: claims.uid,
+        email: claims.email,
+        displayName: matchedEntry?.displayName || claims.name || claims.email,
+        role: 'Super Admin',
+        accountStatus: 'Approved',
+        emailVerified: true,
+        canOverrideAr: superCaps.canOverrideAr,
+        canApprove: superCaps.canApprove,
+        canDelete: superCaps.canDelete,
+        canCreateContract: superCaps.canCreateContract,
+        canEditDraft: superCaps.canEditDraft,
+        canManageUsers: superCaps.canManageUsers,
+        canManageSettings: superCaps.canManageSettings,
+        canExportPdf: superCaps.canExportPdf,
+        canRegisterMachine: superCaps.canRegisterMachine,
+        canEditMachine: superCaps.canEditMachine,
+        canConfirmRhpLink: superCaps.canConfirmRhpLink,
+        canMoveMachine: superCaps.canMoveMachine,
+        canUpdateMachineStatus: superCaps.canUpdateMachineStatus,
+        canOverrideDuplicateMachine: superCaps.canOverrideDuplicateMachine,
+        mfaRequired: false,
+        mfaEnrolled: false,
+        mfaVerified: true,
+        isInitialSystemOwnerBootstrap: true,
+        disabled: false,
+      };
+      syncHeaderGoogleTokenToVault(req, claims.uid, claims.email);
+      next();
+      return;
+    }
+
     const perms = resolvePermissionsFromRegistry(claims.email, serverState.config.authorizedUsers);
     if (!perms.registered) {
       res.status(403).json({
@@ -434,7 +698,8 @@ async function requirePortalAuth(
     }
 
     const mfaState = defaultMfaService.getUserMfaState(claims.email, claims.authTime);
-    if (perms.mfaRequired && !mfaState.mfaVerified) {
+    const bootstrapGrace = hasBootstrapMfaGrace(claims.email, claims.authTime, mfaState.mfaEnrolled);
+    if (perms.mfaRequired && !mfaState.mfaVerified && !bootstrapGrace) {
       res.status(403).json({
         errorCode: 'MFA_REQUIRED' satisfies AuthErrorCode,
         error: mfaState.mfaEnrolled
@@ -463,6 +728,12 @@ async function requirePortalAuth(
       canManageUsers: perms.canManageUsers,
       canManageSettings: perms.canManageSettings,
       canExportPdf: perms.canExportPdf,
+      canRegisterMachine: perms.canRegisterMachine,
+      canEditMachine: perms.canEditMachine,
+      canConfirmRhpLink: perms.canConfirmRhpLink,
+      canMoveMachine: perms.canMoveMachine,
+      canUpdateMachineStatus: perms.canUpdateMachineStatus,
+      canOverrideDuplicateMachine: perms.canOverrideDuplicateMachine,
       mfaRequired: perms.mfaRequired,
       mfaEnrolled: mfaState.mfaEnrolled,
       mfaVerified: mfaState.mfaVerified,
@@ -639,6 +910,31 @@ function getSafePublicConfig(): Omit<SystemConfig, 'authorizedUsers'> & {
   };
 }
 
+function isInitialSystemOwnerBootstrapEligible(claims: VerifiedFirebaseClaims): boolean {
+  if (serverState.initialSetupCompleted) return false;
+  const hasActiveSuperAdmin = serverState.config.authorizedUsers.some(
+    (u) =>
+      normalizeUserRole(u.role) === 'Super Admin' &&
+      u.accountStatus === 'Approved' &&
+      !u.disabled
+  );
+  if (hasActiveSuperAdmin) return false;
+  if (!claims.emailVerified) return false;
+
+  const configuredEmail = getConfiguredInitialAdminEmail();
+  if (!timingSafeEqualStrings(claims.email, configuredEmail)) return false;
+
+  const existing = serverState.config.authorizedUsers.find(
+    (u) => u.email.trim().toLowerCase() === claims.email
+  );
+  if (existing && (existing.disabled || existing.accountStatus === 'Suspended')) {
+    return false;
+  }
+  return true;
+}
+
+const recordedBootstrapSessionAudits = new Set<string>();
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '4mb' }));
@@ -646,6 +942,92 @@ async function startServer() {
   app.get(['/healthz', '/api/health'], (_req: Request, res: Response) => {
     res.status(200).json({ ok: true, port: PORT });
   });
+
+  async function promoteInitialSystemOwnerToSuperAdmin(
+    claims: VerifiedFirebaseClaims
+  ): Promise<{ provisioned: boolean; entry: UserPermissionEntry | null }> {
+    return withAtomicLock(async () => {
+      const hasActiveSuperAdmin = serverState.config.authorizedUsers.some(
+        (u) =>
+          normalizeUserRole(u.role) === 'Super Admin' &&
+          u.accountStatus === 'Approved' &&
+          !u.disabled
+      );
+
+      if (serverState.initialSetupCompleted || hasActiveSuperAdmin) {
+        if (!serverState.initialSetupCompleted) {
+          serverState.initialSetupCompleted = true;
+          saveServerState(serverState);
+        }
+        return { provisioned: false, entry: null };
+      }
+
+      const configuredEmail = getConfiguredInitialAdminEmail();
+      if (!claims.emailVerified) {
+        return { provisioned: false, entry: null };
+      }
+
+      if (!timingSafeEqualStrings(claims.email, configuredEmail)) {
+        return { provisioned: false, entry: null };
+      }
+
+      const nowStr = formatBangkokTimestamp();
+      const existingIdx = serverState.config.authorizedUsers.findIndex(
+        (u) => u.email.trim().toLowerCase() === claims.email
+      );
+      const existing =
+        existingIdx >= 0 ? normalizeUserEntry(serverState.config.authorizedUsers[existingIdx]) : null;
+
+      if (existing && (existing.disabled || existing.accountStatus === 'Suspended')) {
+        return { provisioned: false, entry: null };
+      }
+
+      const caps = getDefaultRoleCapabilities('Super Admin');
+      const adminEntry: UserPermissionEntry = normalizeUserEntry({
+        email: claims.email,
+        uid: claims.uid,
+        displayName: String(existing?.displayName || claims.name || claims.email).trim(),
+        department: existing?.department || 'Risk Control Department',
+        requestNote: existing?.requestNote || '',
+        role: 'Super Admin',
+        accountStatus: 'Approved',
+        emailVerified: true,
+        emailVerifiedAt: existing?.emailVerifiedAt || nowStr,
+        registeredAt: existing?.registeredAt || nowStr,
+        reviewedAt: nowStr,
+        reviewedBy: 'Initial System Owner Bootstrap',
+        reviewNote: 'เจ้าของระบบกำหนดสิทธิ์ Super Admin หลักครั้งแรกและปิด Initial Setup ถาวร',
+        authProvider: claims.signInProvider || existing?.authProvider || 'google.com',
+        ...caps,
+        disabled: false,
+      });
+
+      if (existingIdx >= 0) {
+        serverState.config.authorizedUsers[existingIdx] = adminEntry;
+      } else {
+        serverState.config.authorizedUsers.push(adminEntry);
+      }
+
+      serverState.primarySuperAdminEmail = claims.email;
+      serverState.initialSetupCompleted = true;
+      grantBootstrapMfaGrace(claims.email, claims.authTime);
+      removeLegacySetupTokenFile();
+      saveServerState(serverState);
+
+      await recordSecurityAudit({
+        timestamp: nowStr,
+        actor: claims.email,
+        targetContractId: `USER:${claims.email}`,
+        fieldChanged: 'Initial Super Admin Setup',
+        oldValue: existing?.accountStatus || 'Pending Approval',
+        newValue: 'Super Admin (Approved)',
+        reason:
+          'เจ้าของระบบยืนยันกำหนดตนเองเป็น Super Admin หลักสำเร็จ และปิด Initial Admin Bootstrap ถาวร',
+      });
+
+      return { provisioned: true, entry: adminEntry };
+    });
+  }
 
   // Public portal branding & initial-setup check ONLY (zero sensitive user/Sheets details leaked)
   app.get('/api/sheets/status', (_req: Request, res: Response) => {
@@ -658,6 +1040,7 @@ async function startServer() {
       serviceAccountEmail: null,
       offlineOAuthConfigured: isOfflineOAuthConfigured(),
       initialSetupRequired: !serverState.initialSetupCompleted,
+      initialAdminEmailConfigured: true,
       config: getSafePublicConfig(),
     });
   });
@@ -666,6 +1049,75 @@ async function startServer() {
   app.get('/api/auth/session-status', requireFirebaseIdentity, async (req: AuthedRequest, res: Response) => {
     const claims = req.firebaseClaims!;
     const nowStr = formatBangkokTimestamp();
+    const initialOwnerBootstrap = isInitialSystemOwnerBootstrapEligible(claims);
+
+    if (initialOwnerBootstrap) {
+      const matchedEntry = serverState.config.authorizedUsers.find(
+        (u) => u.email.trim().toLowerCase() === claims.email
+      );
+      const sessionAuditKey = `${claims.uid}:${claims.authTime}`;
+      if (!recordedBootstrapSessionAudits.has(sessionAuditKey)) {
+        recordedBootstrapSessionAudits.add(sessionAuditKey);
+        await recordSecurityAudit({
+          timestamp: nowStr,
+          actor: claims.email,
+          targetContractId: `USER:${claims.email}`,
+          fieldChanged: 'Initial System Owner Bootstrap Access',
+          oldValue: matchedEntry?.accountStatus || 'Unregistered',
+          newValue: 'Initial System Owner (Dashboard Access)',
+          reason:
+            'เจ้าของระบบที่ตรงกับ INITIAL_ADMIN_EMAIL ผ่านขั้นตอน Pending Approval เข้าสู่ Dashboard เพื่อตั้งค่า Super Admin หลัก',
+        });
+      }
+
+      const superCaps = getDefaultRoleCapabilities('Super Admin');
+      const authMode = getSheetsAuthMode();
+      const oauthStatus = defaultTokenVault.getUserStatus(claims.uid);
+
+      res.json({
+        uid: claims.uid,
+        email: claims.email,
+        displayName: matchedEntry?.displayName || claims.name || claims.email,
+        emailVerified: true,
+        signInProvider: claims.signInProvider || 'google.com',
+        registered: Boolean(matchedEntry),
+        accountStatus: 'Approved',
+        role: 'Super Admin',
+        canOverrideAr: superCaps.canOverrideAr,
+        canApprove: superCaps.canApprove,
+        canDelete: superCaps.canDelete,
+        canCreateContract: superCaps.canCreateContract,
+        canEditDraft: superCaps.canEditDraft,
+        canManageUsers: superCaps.canManageUsers,
+        canManageSettings: superCaps.canManageSettings,
+        canExportPdf: superCaps.canExportPdf,
+        canRegisterMachine: superCaps.canRegisterMachine,
+        canEditMachine: superCaps.canEditMachine,
+        canConfirmRhpLink: superCaps.canConfirmRhpLink,
+        canMoveMachine: superCaps.canMoveMachine,
+        canUpdateMachineStatus: superCaps.canUpdateMachineStatus,
+        canOverrideDuplicateMachine: superCaps.canOverrideDuplicateMachine,
+        mfaRequired: false,
+        mfaEnrolled: false,
+        mfaVerified: true,
+        canAccessPortal: true,
+        initialSetupRequired: true,
+        initialAdminEmailConfigured: true,
+        isInitialSystemOwnerBootstrap: true,
+        authMode,
+        serviceAccountEmail: defaultServiceAccountManager.getServiceAccountEmail(),
+        offlineOAuthConfigured: isOfflineOAuthConfigured(),
+        oauthStatus,
+        connectionSummary: {
+          connected: Boolean(serverState.spreadsheetId),
+          spreadsheetId: serverState.spreadsheetId,
+          spreadsheetUrl: serverState.spreadsheetUrl,
+          spreadsheetTitle: serverState.spreadsheetTitle,
+        },
+        config: serverState.config,
+      });
+      return;
+    }
 
     let matchedIdx = serverState.config.authorizedUsers.findIndex(
       (u) => u.email.trim().toLowerCase() === claims.email
@@ -700,6 +1152,7 @@ async function startServer() {
       matchedIdx >= 0 ? normalizeUserEntry(serverState.config.authorizedUsers[matchedIdx]) : null;
     const perms = resolvePermissionsFromRegistry(claims.email, serverState.config.authorizedUsers);
     const mfaState = defaultMfaService.getUserMfaState(claims.email, claims.authTime);
+    const bootstrapGrace = hasBootstrapMfaGrace(claims.email, claims.authTime, mfaState.mfaEnrolled);
 
     const isApproved =
       Boolean(matchedEntry) &&
@@ -707,7 +1160,7 @@ async function startServer() {
       matchedEntry!.accountStatus === 'Approved' &&
       !matchedEntry!.disabled;
 
-    const canAccessPortal = isApproved && (!perms.mfaRequired || mfaState.mfaVerified);
+    const canAccessPortal = isApproved && (!perms.mfaRequired || mfaState.mfaVerified || bootstrapGrace);
 
     if (!canAccessPortal) {
       res.json({
@@ -733,6 +1186,7 @@ async function startServer() {
         mfaVerified: mfaState.mfaVerified,
         canAccessPortal: false,
         initialSetupRequired: !serverState.initialSetupCompleted,
+        initialAdminEmailConfigured: true,
       });
       return;
     }
@@ -757,11 +1211,18 @@ async function startServer() {
       canManageUsers: perms.canManageUsers,
       canManageSettings: perms.canManageSettings,
       canExportPdf: perms.canExportPdf,
+      canRegisterMachine: perms.canRegisterMachine,
+      canEditMachine: perms.canEditMachine,
+      canConfirmRhpLink: perms.canConfirmRhpLink,
+      canMoveMachine: perms.canMoveMachine,
+      canUpdateMachineStatus: perms.canUpdateMachineStatus,
+      canOverrideDuplicateMachine: perms.canOverrideDuplicateMachine,
       mfaRequired: perms.mfaRequired,
       mfaEnrolled: mfaState.mfaEnrolled,
       mfaVerified: mfaState.mfaVerified,
       canAccessPortal: true,
       initialSetupRequired: !serverState.initialSetupCompleted,
+      initialAdminEmailConfigured: true,
       authMode,
       serviceAccountEmail: defaultServiceAccountManager.getServiceAccountEmail(),
       offlineOAuthConfigured: isOfflineOAuthConfigured(),
@@ -865,94 +1326,62 @@ async function startServer() {
     }
   });
 
-  // One-time Initial Super Admin Setup (verified email + single-use backend token, auto-closes forever)
+  // Initial Super Admin Setup confirmation endpoint (verified Firebase Identity + INITIAL_ADMIN_EMAIL; atomic & permanent closure)
   app.post('/api/auth/initial-admin-setup', requireFirebaseIdentity, async (req: AuthedRequest, res: Response) => {
     const claims = req.firebaseClaims!;
-    const body = req.body as { setupToken?: string; displayName?: string };
+    const nowStr = formatBangkokTimestamp();
 
     try {
-      const result = await withAtomicLock(async () => {
-        const hasActiveSuperAdmin = serverState.config.authorizedUsers.some(
-          (u) => normalizeUserRole(u.role) === 'Super Admin' && u.accountStatus === 'Approved' && !u.disabled
-        );
+      const hasActiveSuperAdmin = serverState.config.authorizedUsers.some(
+        (u) => normalizeUserRole(u.role) === 'Super Admin' && u.accountStatus === 'Approved' && !u.disabled
+      );
 
-        if (serverState.initialSetupCompleted || hasActiveSuperAdmin || !serverState.initialSetupTokenHash) {
-          throw new LifecycleRuleError(
-            'Initial Super Admin Setup ถูกปิดใช้งานถาวรแล้ว เนื่องจากมี Super Admin ในระบบแล้ว',
-            403
-          );
-        }
-
-        if (!claims.emailVerified) {
-          throw new LifecycleRuleError(
-            'กรุณายืนยันความเป็นเจ้าของ Email ของคุณให้เรียบร้อยก่อนตั้งค่า Super Admin',
-            403
-          );
-        }
-
-        const submittedToken = String(body.setupToken || '').trim();
-        if (!submittedToken) {
-          throw new LifecycleRuleError('กรุณาระบุ Initial Setup Token ที่ได้จาก Backend', 400);
-        }
-
-        const submittedHash = hashSetupToken(submittedToken);
-        const expectedBuf = Buffer.from(serverState.initialSetupTokenHash, 'hex');
-        const submittedBuf = Buffer.from(submittedHash, 'hex');
-        if (
-          expectedBuf.length !== submittedBuf.length ||
-          !crypto.timingSafeEqual(submittedBuf, expectedBuf)
-        ) {
-          throw new LifecycleRuleError('Initial Setup Token ไม่ถูกต้องหรือหมดอายุแล้ว', 403);
-        }
-
-        const nowStr = formatBangkokTimestamp();
-        const caps = getDefaultRoleCapabilities('Super Admin');
-        const adminEntry: UserPermissionEntry = normalizeUserEntry({
-          email: claims.email,
-          uid: claims.uid,
-          displayName: String(body.displayName || claims.name || claims.email).trim(),
-          department: 'Risk Control Department',
-          role: 'Super Admin',
-          accountStatus: 'Approved',
-          emailVerified: true,
-          emailVerifiedAt: nowStr,
-          registeredAt: nowStr,
-          reviewedAt: nowStr,
-          reviewedBy: 'Initial Setup Bootstrap',
-          reviewNote: 'กำหนดสิทธิ์ Super Admin หลักครั้งแรกผ่าน One-Time Setup Token',
-          authProvider: claims.signInProvider || 'password',
-          ...caps,
-          disabled: false,
-        });
-
-        const existingIdx = serverState.config.authorizedUsers.findIndex(
-          (u) => u.email.trim().toLowerCase() === claims.email
-        );
-        if (existingIdx >= 0) {
-          serverState.config.authorizedUsers[existingIdx] = adminEntry;
-        } else {
-          serverState.config.authorizedUsers.push(adminEntry);
-        }
-
-        // Single-use: permanently lock Initial Setup and clear token hash
-        serverState.initialSetupCompleted = true;
-        serverState.initialSetupTokenHash = null;
-        saveServerState(serverState);
-
+      if (serverState.initialSetupCompleted || hasActiveSuperAdmin) {
         await recordSecurityAudit({
           timestamp: nowStr,
           actor: claims.email,
           targetContractId: `USER:${claims.email}`,
-          fieldChanged: 'Initial Super Admin Setup',
-          oldValue: 'Unconfigured',
-          newValue: 'Super Admin (Approved)',
-          reason: 'ลงทะเบียนบัญชี Super Admin หลักครั้งแรกสำเร็จ และปิด Initial Setup อัตโนมัติ',
+          fieldChanged: 'Initial Setup Blocked',
+          oldValue: 'Closed',
+          newValue: 'Rejected',
+          reason: 'ความพยายามเรียกใช้ Initial Setup หลังจากระบบมี Super Admin หรือปิดใช้งานถาวรแล้ว',
         });
+        throw new LifecycleRuleError(
+          'Initial Super Admin Setup ถูกปิดใช้งานถาวรแล้ว เนื่องจากมี Super Admin ในระบบแล้ว',
+          403
+        );
+      }
 
-        return { ok: true, user: adminEntry };
-      });
+      if (!claims.emailVerified) {
+        throw new LifecycleRuleError(
+          'กรุณายืนยันความเป็นเจ้าของ Email ของคุณให้เรียบร้อยก่อนตั้งค่า Super Admin',
+          403
+        );
+      }
 
-      res.json(result);
+      const configuredEmail = getConfiguredInitialAdminEmail();
+      if (!timingSafeEqualStrings(claims.email, configuredEmail)) {
+        await recordSecurityAudit({
+          timestamp: nowStr,
+          actor: claims.email,
+          targetContractId: `USER:${claims.email}`,
+          fieldChanged: 'Initial Setup Unauthorized Attempt',
+          oldValue: 'Non-Admin Email',
+          newValue: 'Rejected',
+          reason: 'บัญชีผู้ใช้งานไม่ตรงกับ INITIAL_ADMIN_EMAIL ที่กำหนดใน Server Environment',
+        });
+        throw new LifecycleRuleError(
+          'บัญชีนี้ไม่มีสิทธิ์ตั้งค่าเป็นผู้ดูแลระบบหลัก (Initial Super Admin)',
+          403
+        );
+      }
+
+      const outcome = await promoteInitialSystemOwnerToSuperAdmin(claims);
+      if (!outcome.provisioned || !outcome.entry) {
+        throw new LifecycleRuleError('ไม่สามารถดำเนินการตั้งค่า Initial Super Admin ได้', 403);
+      }
+
+      res.json({ ok: true, user: outcome.entry });
     } catch (err) {
       if (err instanceof LifecycleRuleError) {
         res.status(err.statusCode).json({
@@ -1054,6 +1483,7 @@ async function startServer() {
         mfaEnabled: true,
         mfaEnrolledAt: nowStr,
       };
+      clearBootstrapMfaGrace(claims.email);
       saveServerState(serverState);
 
       await recordSecurityAudit({
@@ -1109,9 +1539,16 @@ async function startServer() {
       canManageUsers: user.canManageUsers,
       canManageSettings: user.canManageSettings,
       canExportPdf: user.canExportPdf,
+      canRegisterMachine: user.canRegisterMachine,
+      canEditMachine: user.canEditMachine,
+      canConfirmRhpLink: user.canConfirmRhpLink,
+      canMoveMachine: user.canMoveMachine,
+      canUpdateMachineStatus: user.canUpdateMachineStatus,
+      canOverrideDuplicateMachine: user.canOverrideDuplicateMachine,
       mfaRequired: user.mfaRequired,
       mfaEnrolled: user.mfaEnrolled,
       mfaVerified: user.mfaVerified,
+      isInitialSystemOwnerBootstrap: Boolean(user.isInitialSystemOwnerBootstrap) || undefined,
       authMode,
       serviceAccountEmail: defaultServiceAccountManager.getServiceAccountEmail(),
       offlineOAuthConfigured: isOfflineOAuthConfigured(),
@@ -1153,6 +1590,7 @@ async function startServer() {
         users,
         userAuditLogs,
         initialSetupCompleted: serverState.initialSetupCompleted,
+        primarySuperAdminEmail: serverState.primarySuperAdminEmail,
       });
     }
   );
@@ -1171,6 +1609,8 @@ async function startServer() {
         reviewNote?: string;
         canOverrideAr?: boolean;
         canDelete?: boolean;
+        canUpdateMachineStatus?: boolean;
+        mfaCode?: string;
       };
 
       const action = body.action;
@@ -1220,6 +1660,17 @@ async function startServer() {
             nextRole = body.role;
           }
 
+          if (
+            !serverState.initialSetupCompleted &&
+            (action === 'approve' || action === 'change_role') &&
+            nextRole === 'Super Admin'
+          ) {
+            throw new LifecycleRuleError(
+              'กรุณายืนยันการตั้งค่าบัญชีตนเองเป็น Super Admin หลักให้เสร็จสิ้นก่อนเพิ่ม Super Admin ท่านอื่น',
+              400
+            );
+          }
+
           // Prevent removing the last active Super Admin
           const activeSuperAdmins = serverState.config.authorizedUsers.filter(
             (u) =>
@@ -1238,6 +1689,45 @@ async function startServer() {
               'ไม่สามารถระงับหรือลดสิทธิ์ Super Admin คนสุดท้ายของระบบได้',
               400
             );
+          }
+
+          // Protect Primary Super Admin against unauthorized suspension, demotion, or MFA reset
+          const isPrimaryTarget =
+            Boolean(serverState.primarySuperAdminEmail) &&
+            targetEmail === serverState.primarySuperAdminEmail;
+          const isSensitivePrimaryMutation =
+            isPrimaryTarget &&
+            (action === 'suspend' ||
+              action === 'reject' ||
+              action === 'reset_mfa' ||
+              (action === 'change_role' && nextRole !== 'Super Admin'));
+
+          if (isSensitivePrimaryMutation) {
+            const mfaCode = String(body.mfaCode || '').replace(/\s+/g, '');
+            if (!/^\d{6}$/.test(mfaCode)) {
+              throw new LifecycleRuleError(
+                'การเปลี่ยนแปลงหรือรีเซ็ตสิทธิ์บัญชี Super Admin หลัก จำเป็นต้องยืนยันรหัส OTP 6 หลักจาก Authenticator เพิ่มเติม',
+                403
+              );
+            }
+            const verifiedMfa = defaultMfaService.verifyLoginCode(
+              actor.uid,
+              actor.email,
+              req.firebaseClaims?.authTime || 0,
+              mfaCode
+            );
+            if (!verifiedMfa) {
+              throw new LifecycleRuleError(
+                'รหัส MFA ยืนยันสิทธิ์เพิ่มเติมไม่ถูกต้อง ไม่สามารถแก้ไขบัญชี Super Admin หลักได้',
+                403
+              );
+            }
+            if (!note) {
+              throw new LifecycleRuleError(
+                'กรุณาระบุเหตุผลประกอบการเปลี่ยนแปลงบัญชี Super Admin หลักเพื่อบันทึกใน Audit Log',
+                400
+              );
+            }
           }
 
           if ((action === 'reject' || action === 'suspend') && !note) {
@@ -1311,6 +1801,10 @@ async function startServer() {
               body.canDelete !== undefined && nextRole !== 'Super Admin' && nextRole !== 'Viewer'
                 ? Boolean(body.canDelete)
                 : caps.canDelete,
+            canUpdateMachineStatus:
+              body.canUpdateMachineStatus !== undefined && nextRole === 'Approver'
+                ? Boolean(body.canUpdateMachineStatus)
+                : caps.canUpdateMachineStatus,
             reviewedAt: nowStr,
             reviewedBy: actor.email,
             reviewNote:
@@ -1515,6 +2009,7 @@ async function startServer() {
     const claims = req.firebaseClaims!;
     defaultTokenVault.clearUserTokens(claims.uid);
     defaultMfaService.clearSessionVerification(claims.email);
+    clearBootstrapMfaGrace(claims.email);
     res.json({ ok: true });
   });
 
@@ -1680,6 +2175,22 @@ async function startServer() {
         }
         saveServerState(serverState);
 
+        const hydratedTransactions = dbData.transactions.map((tx) =>
+          hydrateTransactionWithRiskControl(tx, dbData.auditLogs)
+        );
+
+        try {
+          ensureSeededBranches(serverState.machineTracking);
+          await syncFullMachineSnapshotToSheets(
+            accessToken,
+            meta.spreadsheetId,
+            serverState.machineTracking,
+            user.email
+          );
+        } catch {
+          // Do not break Phase 1 init if Phase 2 optional worksheet sync encounters transient error
+        }
+
         return {
           connected: true,
           spreadsheetId: meta.spreadsheetId,
@@ -1689,6 +2200,7 @@ async function startServer() {
           authMode: getSheetsAuthMode(),
           serviceAccountEmail: defaultServiceAccountManager.getServiceAccountEmail(),
           ...dbData,
+          transactions: hydratedTransactions,
           config: serverState.config,
         };
       });
@@ -1739,6 +2251,22 @@ async function startServer() {
         }
         saveServerState(serverState);
 
+        const hydratedTransactions = dbData.transactions.map((tx) =>
+          hydrateTransactionWithRiskControl(tx, dbData.auditLogs)
+        );
+
+        try {
+          ensureSeededBranches(serverState.machineTracking);
+          await syncFullMachineSnapshotToSheets(
+            accessToken,
+            meta.spreadsheetId,
+            serverState.machineTracking,
+            user.email
+          );
+        } catch {
+          // Do not break Phase 1 connect if Phase 2 optional worksheet sync encounters transient error
+        }
+
         return {
           connected: true,
           spreadsheetId: meta.spreadsheetId,
@@ -1748,6 +2276,7 @@ async function startServer() {
           authMode: getSheetsAuthMode(),
           serviceAccountEmail: defaultServiceAccountManager.getServiceAccountEmail(),
           ...dbData,
+          transactions: hydratedTransactions,
           config: serverState.config,
         };
       });
@@ -1842,12 +2371,20 @@ async function startServer() {
         }
         saveServerState(serverState);
 
-        // Merge securityAuditLogs with Sheets Audit_Log for Super Admin / Approver
+        // Hydrate every transaction with Risk Control Review Status & append-only history
+        const hydratedTransactions = dbData.transactions.map((tx) =>
+          hydrateTransactionWithRiskControl(tx, dbData.auditLogs)
+        );
+
+        // Merge securityAuditLogs with Sheets Audit_Log (full log for Super Admin / Approver; Risk Control status logs for Risk Control)
+        const allMergedLogs = [...dbData.auditLogs, ...serverState.securityAuditLogs.slice().reverse()]
+          .sort((a, b) => b.timestamp.localeCompare(a.timestamp));
         const combinedAuditLogs =
           user.role === 'Super Admin' || user.role === 'Approver'
-            ? [...dbData.auditLogs, ...serverState.securityAuditLogs.slice().reverse()]
-                .sort((a, b) => b.timestamp.localeCompare(a.timestamp))
-            : [];
+            ? allMergedLogs
+            : user.role === 'Risk Control'
+              ? allMergedLogs.filter((entry) => entry.fieldChanged === 'Risk Control Review Status')
+              : [];
 
         return {
           connected: true,
@@ -1857,7 +2394,7 @@ async function startServer() {
           sheetsPresent: meta.sheets.map((s) => s.properties.title),
           authMode: getSheetsAuthMode(),
           serviceAccountEmail: defaultServiceAccountManager.getServiceAccountEmail(),
-          transactions: dbData.transactions,
+          transactions: hydratedTransactions,
           schedulesByContract: dbData.schedulesByContract,
           auditLogs: combinedAuditLogs,
           config:
@@ -1987,6 +2524,8 @@ async function startServer() {
         financialInput?: FinancialInput;
         transactionStatus?: TransactionStatus;
         duplicateReason?: string;
+        riskControlStatus?: RiskControlReviewStatus;
+        riskControlRemarks?: string;
       };
 
       const rhpContractId = String(body.rhpContractId || '').trim();
@@ -2039,9 +2578,42 @@ async function startServer() {
         return;
       }
 
+      const requestedRiskStatus: RiskControlReviewStatus =
+        body.riskControlStatus !== undefined
+          ? normalizeRiskControlStatus(body.riskControlStatus)
+          : 'Pending';
+      if (
+        body.riskControlStatus !== undefined &&
+        !['Approved', 'Pending', 'Not Approved'].includes(String(body.riskControlStatus))
+      ) {
+        res.status(400).json({ error: 'สถานะการพิจารณาของฝ่าย Risk Control ไม่ถูกต้อง' });
+        return;
+      }
+      if (
+        requestedRiskStatus !== 'Pending' &&
+        !canUserUpdateRiskControlStatus(user.role)
+      ) {
+        res.status(403).json({
+          errorCode: 'INSUFFICIENT_PERMISSION' satisfies AuthErrorCode,
+          error: 'เฉพาะฝ่าย Risk Control หรือ Super Admin เท่านั้นที่สามารถกำหนดสถานะการพิจารณาได้',
+        });
+        return;
+      }
+      const riskControlRemarks = String(body.riskControlRemarks || '').trim().slice(0, 1000);
+
       const now = new Date();
       const timestamp = formatBangkokTimestamp(now);
       const transactionDate = formatBangkokDate(now);
+
+      const initialRcHistoryEntry: RiskControlStatusHistoryEntry = {
+        rhpContractId,
+        oldStatus: 'New',
+        newStatus: requestedRiskStatus,
+        remarks: riskControlRemarks,
+        reviewedAt: timestamp,
+        reviewedBy: user.email,
+        reviewedByName: user.displayName,
+      };
 
       const newTx: RhpTransaction = {
         timestamp,
@@ -2067,6 +2639,12 @@ async function startServer() {
         createdBy: user.email,
         approvedBy: requestedStatus === 'Approved' ? user.email : '',
         lastUpdated: timestamp,
+        riskControlStatus: requestedRiskStatus,
+        riskControlRemarks,
+        riskControlReviewedAt: timestamp,
+        riskControlReviewedBy: user.email,
+        riskControlReviewedByName: user.displayName,
+        riskControlHistory: [initialRcHistoryEntry],
       };
 
       const auditEntries: AuditLogEntry[] = [];
@@ -2103,6 +2681,16 @@ async function startServer() {
           reason: 'อนุมัติรายการเมื่อบันทึก',
         });
       }
+      const rcAuditEntry: AuditLogEntry = {
+        timestamp,
+        actor: user.email,
+        targetContractId: rhpContractId,
+        fieldChanged: 'Risk Control Review Status',
+        oldValue: 'New',
+        newValue: requestedRiskStatus,
+        reason: riskControlRemarks || '-',
+      };
+      auditEntries.push(rcAuditEntry);
 
       const saveOutcome = await withAtomicLock(async () => {
         return withSheetsAccess(req, async (accessToken) => {
@@ -2200,8 +2788,19 @@ async function startServer() {
         return;
       }
 
+      // Persist initial Risk Control Review Status & append-only history on server state
+      serverState.riskControlReviews[rhpContractId] = {
+        currentStatus: requestedRiskStatus,
+        remarks: riskControlRemarks,
+        reviewedAt: timestamp,
+        reviewedBy: user.email,
+        reviewedByName: user.displayName,
+        history: [initialRcHistoryEntry],
+      };
+      await recordSecurityAudit(rcAuditEntry, null);
+
       res.json({
-        transaction: newTx,
+        transaction: hydrateTransactionWithRiskControl(newTx),
         schedule: calc.schedule,
         auditEntries,
       });
@@ -2209,6 +2808,166 @@ async function startServer() {
       sendRouteError(res, err, 'ไม่สามารถบันทึกรายการลง Google Sheets ได้', 400);
     }
   });
+
+  // Update Risk Control Review Status with append-only history & RBAC enforcement
+  app.post(
+    '/api/contracts/:contractId/risk-control-status',
+    requirePortalAuth,
+    async (req: AuthedRequest, res: Response) => {
+      const user = req.portalUser!;
+      if (!canUserUpdateRiskControlStatus(user.role)) {
+        res.status(403).json({
+          errorCode: 'INSUFFICIENT_PERMISSION' satisfies AuthErrorCode,
+          error: 'เฉพาะฝ่าย Risk Control หรือ Super Admin เท่านั้นที่สามารถกำหนดสถานะการพิจารณาได้',
+        });
+        return;
+      }
+
+      if (!serverState.spreadsheetId) {
+        res.status(400).json({ error: 'ยังไม่ได้เชื่อมต่อฐานข้อมูล Google Sheets' });
+        return;
+      }
+
+      const contractId = String(req.params.contractId || '').trim();
+      const body = req.body as {
+        status?: string;
+        remarks?: string;
+      };
+
+      const rawStatus = String(body.status || '').trim();
+      if (!['Approved', 'Pending', 'Not Approved'].includes(rawStatus)) {
+        res.status(400).json({
+          error: 'กรุณาเลือกสถานะการพิจารณาให้ถูกต้อง (Approved, Pending หรือ Not Approved)',
+        });
+        return;
+      }
+
+      const nextStatus = rawStatus as RiskControlReviewStatus;
+      const remarks = String(body.remarks || '').trim().slice(0, 1000);
+
+      try {
+        const result = await withAtomicLock(async () => {
+          return withSheetsAccess(req, async (accessToken) => {
+            const dbData = await readAllDatabaseData(
+              accessToken,
+              serverState.spreadsheetId!,
+              serverState.config
+            );
+            const existingTx = dbData.transactions.find((t) => t.rhpContractId === contractId);
+            if (!existingTx) {
+              throw new LifecycleRuleError(`ไม่พบเลขที่สัญญา ${contractId}`, 404);
+            }
+            if (existingTx.isDeleted || existingTx.transactionStatus === 'Deleted') {
+              throw new LifecycleRuleError(
+                'รายการนี้ถูกลบแล้ว ไม่สามารถเปลี่ยนสถานะการพิจารณาของฝ่าย Risk Control ได้',
+                400
+              );
+            }
+
+            const hydratedExisting = hydrateTransactionWithRiskControl(existingTx, dbData.auditLogs);
+            const oldStatus: RiskControlReviewStatus =
+              hydratedExisting.riskControlStatus || 'Pending';
+            const nowStr = formatBangkokTimestamp();
+
+            const historyEntry: RiskControlStatusHistoryEntry = {
+              rhpContractId: contractId,
+              oldStatus,
+              newStatus: nextStatus,
+              remarks,
+              reviewedAt: nowStr,
+              reviewedBy: user.email,
+              reviewedByName: user.displayName,
+            };
+
+            const auditEntry: AuditLogEntry = {
+              timestamp: nowStr,
+              actor: user.email,
+              targetContractId: contractId,
+              fieldChanged: 'Risk Control Review Status',
+              oldValue: oldStatus,
+              newValue: nextStatus,
+              reason: remarks || '-',
+            };
+
+            await appendAuditLogsToSheet(accessToken, serverState.spreadsheetId!, [auditEntry]);
+
+            const priorRecord = serverState.riskControlReviews[contractId];
+            const priorHistory = priorRecord?.history
+              ? [...priorRecord.history]
+              : buildMergedRiskControlHistory(contractId, dbData.auditLogs);
+            priorHistory.unshift(historyEntry);
+
+            const updatedRecord: RiskControlReviewRecord = {
+              currentStatus: nextStatus,
+              remarks,
+              reviewedAt: nowStr,
+              reviewedBy: user.email,
+              reviewedByName: user.displayName,
+              history: priorHistory,
+            };
+
+            serverState.riskControlReviews[contractId] = updatedRecord;
+            await recordSecurityAudit(auditEntry, null);
+
+            return {
+              transaction: hydrateTransactionWithRiskControl(existingTx, [
+                ...dbData.auditLogs,
+                auditEntry,
+              ]),
+              review: updatedRecord,
+              auditEntry,
+            };
+          });
+        });
+
+        res.json(result);
+      } catch (err) {
+        sendRouteError(res, err, 'ไม่สามารถบันทึกสถานะการพิจารณาของฝ่าย Risk Control ได้', 400);
+      }
+    }
+  );
+
+  // Read append-only Risk Control Status History for a contract
+  app.get(
+    '/api/contracts/:contractId/risk-control-history',
+    requirePortalAuth,
+    async (req: AuthedRequest, res: Response) => {
+      const contractId = String(req.params.contractId || '').trim();
+      let sheetLogs: AuditLogEntry[] = [];
+      if (serverState.spreadsheetId) {
+        try {
+          sheetLogs = await withSheetsAccess(req, async (accessToken) => {
+            const dbData = await readAllDatabaseData(
+              accessToken,
+              serverState.spreadsheetId!,
+              serverState.config
+            );
+            return dbData.auditLogs;
+          });
+        } catch {
+          sheetLogs = [];
+        }
+      }
+
+      const history = buildMergedRiskControlHistory(contractId, sheetLogs);
+      const record = serverState.riskControlReviews[contractId];
+      const latest = history[0];
+
+      res.json({
+        contractId,
+        currentStatus: record
+          ? normalizeRiskControlStatus(record.currentStatus)
+          : latest
+            ? normalizeRiskControlStatus(latest.newStatus)
+            : 'Pending',
+        remarks: record?.remarks ?? latest?.remarks ?? '',
+        reviewedAt: record?.reviewedAt ?? latest?.reviewedAt ?? '',
+        reviewedBy: record?.reviewedBy ?? latest?.reviewedBy ?? '',
+        reviewedByName: record?.reviewedByName ?? latest?.reviewedByName ?? '',
+        history,
+      });
+    }
+  );
 
   // Update / Approve / Reject / Send Back / Amend an existing transaction with Audit Trail enforcement
   app.put(
@@ -2604,6 +3363,15 @@ async function startServer() {
                   : finalRole === 'Viewer'
                     ? false
                     : Boolean(u.canDelete ?? caps.canDelete),
+              canUpdateMachineStatus:
+                finalRole === 'Super Admin' || finalRole === 'Risk Control'
+                  ? true
+                  : finalRole === 'Approver'
+                    ? Boolean(
+                        u.canUpdateMachineStatus ??
+                          (prev?.role === 'Approver' ? prev.canUpdateMachineStatus : false)
+                      )
+                    : false,
               disabled: finalDisabled,
               displayName: u.displayName || prev?.displayName || email,
             });
@@ -2617,6 +3385,23 @@ async function startServer() {
             error: 'ต้องมีบัญชี Super Admin ที่ใช้งานได้อย่างน้อย 1 บัญชีเสมอ',
           });
           return;
+        }
+        if (serverState.primarySuperAdminEmail && existingMap.has(serverState.primarySuperAdminEmail)) {
+          const primaryAfter = mapped.find(
+            (u) => u.email.trim().toLowerCase() === serverState.primarySuperAdminEmail
+          );
+          if (
+            !primaryAfter ||
+            primaryAfter.role !== 'Super Admin' ||
+            primaryAfter.accountStatus !== 'Approved' ||
+            primaryAfter.disabled
+          ) {
+            res.status(403).json({
+              error:
+                'ห้ามลบ ระงับ หรือลดสิทธิ์ Super Admin หลักผ่านหน้าตั้งค่าระบบ กรุณาดำเนินการผ่าน User Approval Center พร้อมการยืนยัน MFA',
+            });
+            return;
+          }
         }
         nextUsers = mapped;
       }
@@ -2677,7 +3462,10 @@ async function startServer() {
         return;
       }
 
-      const tx = body.transaction;
+      const tx = hydrateTransactionWithRiskControl({
+        ...body.transaction,
+        riskControlStatus: normalizeRiskControlStatus(body.transaction.riskControlStatus),
+      });
       const schedule =
         Array.isArray(body.schedule) && body.schedule.length > 0
           ? body.schedule
@@ -2714,6 +3502,669 @@ async function startServer() {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'ไม่สามารถสร้างไฟล์ PDF ได้',
       });
+    }
+  });
+
+  // ============================================================================
+  // Phase 2: Machine Tracking & Repossession Management APIs
+  // ============================================================================
+
+  function toMachineActorContext(user: PortalUser): MachineActorContext {
+    return {
+      email: user.email,
+      displayName: user.displayName,
+      role: user.role,
+      canRegisterMachine: user.canRegisterMachine,
+      canEditMachine: user.canEditMachine,
+      canConfirmRhpLink: user.canConfirmRhpLink,
+      canMoveMachine: user.canMoveMachine,
+      canUpdateMachineStatus: user.canUpdateMachineStatus,
+      canOverrideDuplicateMachine: user.canOverrideDuplicateMachine,
+    };
+  }
+
+  function mergeSheetMachineSnapshotWithLocal(
+    sheetData: Omit<MachineTrackingSnapshot, 'runningNumbers'>
+  ): MachineTrackingSnapshot {
+    ensureSeededBranches(serverState.machineTracking);
+    const byId = <T>(
+      localItems: T[],
+      sheetItems: T[],
+      getKey: (item: T) => string
+    ): T[] => {
+      const map = new Map<string, T>();
+      for (const item of sheetItems) {
+        map.set(getKey(item), item);
+      }
+      for (const item of localItems) {
+        if (!map.has(getKey(item))) {
+          map.set(getKey(item), item);
+        }
+      }
+      return Array.from(map.values());
+    };
+
+    const records = byId(serverState.machineTracking.records, sheetData.records, (r) => r.machineRecordId);
+    const returnHistory = byId(
+      serverState.machineTracking.returnHistory,
+      sheetData.returnHistory,
+      (r) => r.intakeId
+    );
+    const locationHistory = byId(
+      serverState.machineTracking.locationHistory,
+      sheetData.locationHistory,
+      (r) => r.movementId
+    );
+    const rhpLinks = byId(
+      serverState.machineTracking.rhpLinks,
+      sheetData.rhpLinks,
+      (r) => r.linkId
+    );
+    const statusHistory = byId(
+      serverState.machineTracking.statusHistory,
+      sheetData.statusHistory,
+      (r) => r.statusHistoryId
+    );
+    const branches = byId(
+      serverState.machineTracking.branches,
+      sheetData.branches,
+      (r) => r.branchId
+    );
+
+    return {
+      records,
+      returnHistory,
+      locationHistory,
+      rhpLinks,
+      statusHistory,
+      branches,
+      runningNumbers: { ...(serverState.machineTracking.runningNumbers || {}) },
+    };
+  }
+
+  async function resolveAuthoritativeRhpTransactions(
+    req: AuthedRequest
+  ): Promise<RhpTransaction[]> {
+    if (!serverState.spreadsheetId) return [];
+    try {
+      return await withSheetsAccess(req, async (accessToken) => {
+        const dbData = await readAllDatabaseData(
+          accessToken,
+          serverState.spreadsheetId!,
+          serverState.config
+        );
+        return dbData.transactions.map((tx) =>
+          hydrateTransactionWithRiskControl(tx, dbData.auditLogs)
+        );
+      });
+    } catch {
+      return [];
+    }
+  }
+
+  // Read all Phase 2 Machine Tracking records, histories, links, and branches (All 4 approved roles)
+  app.get('/api/machines', requirePortalAuth, async (req: AuthedRequest, res: Response) => {
+    const user = req.portalUser!;
+    try {
+      ensureSeededBranches(serverState.machineTracking);
+      let syncedToSheets = false;
+
+      if (serverState.spreadsheetId) {
+        try {
+          const sheetData = await withSheetsAccess(req, async (accessToken) => {
+            await ensureMachineWorksheetsAndHeaders(
+              accessToken,
+              serverState.spreadsheetId!,
+              user.email,
+              serverState.machineTracking.branches
+            );
+            return readMachineTrackingFromSheets(accessToken, serverState.spreadsheetId!);
+          });
+          serverState.machineTracking = mergeSheetMachineSnapshotWithLocal(sheetData);
+          saveServerState(serverState);
+          syncedToSheets = true;
+        } catch {
+          syncedToSheets = false;
+        }
+      }
+
+      const machineAuditLogs = serverState.securityAuditLogs
+        .filter(
+          (log) =>
+            log.targetContractId.startsWith('MACHINE:') ||
+            log.targetContractId.startsWith('BRANCH:')
+        )
+        .slice()
+        .reverse();
+
+      res.json({
+        snapshot: serverState.machineTracking,
+        syncedToSheets,
+        spreadsheetConnected: Boolean(serverState.spreadsheetId),
+        machineAuditLogs,
+      });
+    } catch (err) {
+      sendRouteError(res, err, 'ไม่สามารถโหลดข้อมูลระบบติดตามเครื่องจักรได้', 500);
+    }
+  });
+
+  // Lookup duplicate machine Serial Number & candidate RHP contracts from Phase 1 DB
+  app.get('/api/machines/lookup', requirePortalAuth, async (req: AuthedRequest, res: Response) => {
+    try {
+      const serial = String(req.query.serial || '').trim();
+      const customerId = String(req.query.customerId || '').trim();
+      const originalContractNumber = String(req.query.originalContractNumber || '').trim();
+
+      ensureSeededBranches(serverState.machineTracking);
+      if (serverState.spreadsheetId) {
+        try {
+          const sheetData = await withSheetsAccess(req, async (accessToken) =>
+            readMachineTrackingFromSheets(accessToken, serverState.spreadsheetId!)
+          );
+          serverState.machineTracking = mergeSheetMachineSnapshotWithLocal(sheetData);
+          saveServerState(serverState);
+        } catch {
+          // Use local authoritative state if Sheets read is unavailable
+        }
+      }
+
+      const normSerial = normalizeSerialKey(serial);
+      const exactMachineMatch = normSerial
+        ? serverState.machineTracking.records.find(
+            (r) => normalizeSerialKey(r.machineSerialNumber) === normSerial
+          ) || null
+        : null;
+
+      const returnHistory = exactMachineMatch
+        ? serverState.machineTracking.returnHistory.filter(
+            (h) => h.machineRecordId === exactMachineMatch.machineRecordId
+          )
+        : [];
+
+      const rhpTransactions = await resolveAuthoritativeRhpTransactions(req);
+      const candidateRhpContracts = findRhpContractCandidates(
+        {
+          customerId,
+          machineSerialNumber: serial,
+          originalContractNumber,
+        },
+        rhpTransactions
+      );
+
+      res.json({
+        exactMachineMatch,
+        returnHistory,
+        candidateRhpContracts,
+      });
+    } catch (err) {
+      sendRouteError(res, err, 'ไม่สามารถตรวจสอบข้อมูลเครื่องจักรและสัญญา RHP ได้', 500);
+    }
+  });
+
+  // Register new repossessed/returned machine OR add repeat return intake on existing Machine Record
+  app.post('/api/machines/register', requirePortalAuth, async (req: AuthedRequest, res: Response) => {
+    const user = req.portalUser!;
+    if (!user.canRegisterMachine) {
+      res.status(403).json({
+        errorCode: 'INSUFFICIENT_PERMISSION' satisfies AuthErrorCode,
+        error: 'บทบาทของคุณไม่มีสิทธิ์ลงทะเบียนเครื่องจักรยึดคืน/รับคืน (เฉพาะ Super Admin หรือ Risk Control)',
+      });
+      return;
+    }
+
+    try {
+      const body = req.body as RegisterMachineInput;
+      const result = await withAtomicLock(async () => {
+        ensureSeededBranches(serverState.machineTracking);
+        let rhpTransactions: RhpTransaction[] = [];
+
+        if (serverState.spreadsheetId) {
+          const sheetBundle = await withSheetsAccess(req, async (accessToken) => {
+            await ensureMachineWorksheetsAndHeaders(
+              accessToken,
+              serverState.spreadsheetId!,
+              user.email,
+              serverState.machineTracking.branches
+            );
+            const [sheetMachineData, dbData] = await Promise.all([
+              readMachineTrackingFromSheets(accessToken, serverState.spreadsheetId!),
+              readAllDatabaseData(accessToken, serverState.spreadsheetId!, serverState.config),
+            ]);
+            return {
+              sheetMachineData,
+              rhpTransactions: dbData.transactions.map((tx) =>
+                hydrateTransactionWithRiskControl(tx, dbData.auditLogs)
+              ),
+            };
+          });
+          serverState.machineTracking = mergeSheetMachineSnapshotWithLocal(
+            sheetBundle.sheetMachineData
+          );
+          rhpTransactions = sheetBundle.rhpTransactions;
+        }
+
+        const outcome = registerMachineIntakeInSnapshot({
+          snapshot: serverState.machineTracking,
+          rhpTransactions,
+          actor: toMachineActorContext(user),
+          input: body,
+        });
+
+        if (serverState.spreadsheetId) {
+          try {
+            await withSheetsAccess(req, async (accessToken) => {
+              await applyMachineDeltaToSheetsWithRollback(
+                accessToken,
+                serverState.spreadsheetId!,
+                user.email,
+                outcome.delta,
+                outcome.nextSnapshot.branches
+              );
+            });
+          } catch (sheetsErr) {
+            await recordSecurityAudit({
+              timestamp: formatBangkokTimestamp(),
+              actor: user.email,
+              targetContractId: `MACHINE:${outcome.record.machineRecordId}`,
+              fieldChanged: 'Google Sheets Write Rollback',
+              oldValue: 'Pending Write',
+              newValue: 'Rolled Back',
+              reason:
+                sheetsErr instanceof Error
+                  ? sheetsErr.message
+                  : 'ยกเลิกการบันทึกเนื่องจากเกิดข้อผิดพลาดระหว่างเขียน Google Sheets',
+            });
+            throw sheetsErr;
+          }
+        }
+
+        serverState.machineTracking = outcome.nextSnapshot;
+        saveServerState(serverState);
+        for (const entry of outcome.auditEntries) {
+          await recordSecurityAudit(entry, null);
+        }
+
+        return outcome;
+      });
+
+      res.json({
+        record: result.record,
+        intakeEvent: result.intakeEvent,
+        locationEvent: result.locationEvent,
+        statusEvent: result.statusEvent,
+        createdLinks: result.createdLinks,
+        auditEntries: result.auditEntries,
+      });
+    } catch (err) {
+      if (err instanceof DuplicateMachineSerialError) {
+        res.status(409).json({
+          errorCode: err.errorCode,
+          error: err.message,
+          existingMachine: err.existingMachine,
+          returnHistory: err.returnHistory,
+        });
+        return;
+      }
+      sendRouteError(res, err, 'ไม่สามารถลงทะเบียนเครื่องจักรได้', 400);
+    }
+  });
+
+  // Update machine / customer metadata (Super Admin or Risk Control only)
+  app.put('/api/machines/:machineRecordId', requirePortalAuth, async (req: AuthedRequest, res: Response) => {
+    const user = req.portalUser!;
+    if (!user.canEditMachine) {
+      res.status(403).json({
+        errorCode: 'INSUFFICIENT_PERMISSION' satisfies AuthErrorCode,
+        error: 'บทบาทของคุณไม่มีสิทธิ์แก้ไขข้อมูลเครื่องจักร',
+      });
+      return;
+    }
+
+    const machineRecordId = decodeURIComponent(String(req.params.machineRecordId || '')).trim();
+    try {
+      const result = await withAtomicLock(async () => {
+        ensureSeededBranches(serverState.machineTracking);
+        if (serverState.spreadsheetId) {
+          const sheetData = await withSheetsAccess(req, async (accessToken) =>
+            readMachineTrackingFromSheets(accessToken, serverState.spreadsheetId!)
+          );
+          serverState.machineTracking = mergeSheetMachineSnapshotWithLocal(sheetData);
+        }
+
+        const outcome = updateMachineMetadataInSnapshot({
+          snapshot: serverState.machineTracking,
+          actor: toMachineActorContext(user),
+          machineRecordId,
+          input: req.body as {
+            machineModel?: string;
+            brand?: string;
+            customerId?: string;
+            customerName?: string;
+            originalContractNumber?: string;
+            latestCondition?: MachineTrackingSnapshot['records'][number]['latestCondition'];
+            remarks?: string;
+            editReason: string;
+          },
+        });
+
+        if (serverState.spreadsheetId) {
+          await withSheetsAccess(req, async (accessToken) => {
+            await applyMachineDeltaToSheetsWithRollback(
+              accessToken,
+              serverState.spreadsheetId!,
+              user.email,
+              outcome.delta,
+              outcome.nextSnapshot.branches
+            );
+          });
+        }
+
+        serverState.machineTracking = outcome.nextSnapshot;
+        saveServerState(serverState);
+        for (const entry of outcome.auditEntries) {
+          await recordSecurityAudit(entry, null);
+        }
+        return outcome;
+      });
+
+      res.json({ record: result.record, auditEntries: result.auditEntries });
+    } catch (err) {
+      sendRouteError(res, err, 'ไม่สามารถแก้ไขข้อมูลเครื่องจักรได้', 400);
+    }
+  });
+
+  // Record append-only Machine Location Movement (Province + Branch) or traceable Movement Correction
+  app.post('/api/machines/:machineRecordId/move', requirePortalAuth, async (req: AuthedRequest, res: Response) => {
+    const user = req.portalUser!;
+    if (!user.canMoveMachine) {
+      res.status(403).json({
+        errorCode: 'INSUFFICIENT_PERMISSION' satisfies AuthErrorCode,
+        error: 'บทบาทของคุณไม่มีสิทธิ์บันทึกการเคลื่อนย้ายเครื่องจักร',
+      });
+      return;
+    }
+
+    const machineRecordId = decodeURIComponent(String(req.params.machineRecordId || '')).trim();
+    try {
+      const result = await withAtomicLock(async () => {
+        ensureSeededBranches(serverState.machineTracking);
+        if (serverState.spreadsheetId) {
+          const sheetData = await withSheetsAccess(req, async (accessToken) =>
+            readMachineTrackingFromSheets(accessToken, serverState.spreadsheetId!)
+          );
+          serverState.machineTracking = mergeSheetMachineSnapshotWithLocal(sheetData);
+        }
+
+        const outcome = moveMachineLocationInSnapshot({
+          snapshot: serverState.machineTracking,
+          actor: toMachineActorContext(user),
+          machineRecordId,
+          input: req.body as {
+            toProvince: string;
+            toBranch: string;
+            movedAt?: string;
+            movementReason: string;
+            movedBy: string;
+            receivedBy: string;
+            remarks?: string;
+            correctionOfMovementId?: string;
+          },
+        });
+
+        if (serverState.spreadsheetId) {
+          await withSheetsAccess(req, async (accessToken) => {
+            await applyMachineDeltaToSheetsWithRollback(
+              accessToken,
+              serverState.spreadsheetId!,
+              user.email,
+              outcome.delta,
+              outcome.nextSnapshot.branches
+            );
+          });
+        }
+
+        serverState.machineTracking = outcome.nextSnapshot;
+        saveServerState(serverState);
+        for (const entry of outcome.auditEntries) {
+          await recordSecurityAudit(entry, null);
+        }
+        return outcome;
+      });
+
+      res.json({
+        record: result.record,
+        movement: result.movement,
+        auditEntries: result.auditEntries,
+      });
+    } catch (err) {
+      sendRouteError(res, err, 'ไม่สามารถบันทึกการเคลื่อนย้ายเครื่องจักรได้', 400);
+    }
+  });
+
+  // Change Machine Status independently (NEVER alters RHP Review Status or RHP Link Status)
+  app.post('/api/machines/:machineRecordId/status', requirePortalAuth, async (req: AuthedRequest, res: Response) => {
+    const user = req.portalUser!;
+    if (!user.canUpdateMachineStatus) {
+      res.status(403).json({
+        errorCode: 'INSUFFICIENT_PERMISSION' satisfies AuthErrorCode,
+        error: 'บทบาทของคุณไม่มีสิทธิ์เปลี่ยนสถานะเครื่องจักร',
+      });
+      return;
+    }
+
+    const machineRecordId = decodeURIComponent(String(req.params.machineRecordId || '')).trim();
+    try {
+      const result = await withAtomicLock(async () => {
+        ensureSeededBranches(serverState.machineTracking);
+        if (serverState.spreadsheetId) {
+          const sheetData = await withSheetsAccess(req, async (accessToken) =>
+            readMachineTrackingFromSheets(accessToken, serverState.spreadsheetId!)
+          );
+          serverState.machineTracking = mergeSheetMachineSnapshotWithLocal(sheetData);
+        }
+
+        const outcome = changeMachineStatusInSnapshot({
+          snapshot: serverState.machineTracking,
+          actor: toMachineActorContext(user),
+          machineRecordId,
+          input: req.body as {
+            newStatus: MachineTrackingSnapshot['records'][number]['currentMachineStatus'];
+            reason: string;
+          },
+        });
+
+        if (serverState.spreadsheetId) {
+          await withSheetsAccess(req, async (accessToken) => {
+            await applyMachineDeltaToSheetsWithRollback(
+              accessToken,
+              serverState.spreadsheetId!,
+              user.email,
+              outcome.delta,
+              outcome.nextSnapshot.branches
+            );
+          });
+        }
+
+        serverState.machineTracking = outcome.nextSnapshot;
+        saveServerState(serverState);
+        for (const entry of outcome.auditEntries) {
+          await recordSecurityAudit(entry, null);
+        }
+        return outcome;
+      });
+
+      res.json({
+        record: result.record,
+        statusEntry: result.statusEntry,
+        auditEntries: result.auditEntries,
+      });
+    } catch (err) {
+      sendRouteError(res, err, 'ไม่สามารถเปลี่ยนสถานะเครื่องจักรได้', 400);
+    }
+  });
+
+  // Manage Machine <-> RHP Contract Link independently (NEVER alters Machine Status or RHP Contract data)
+  app.post('/api/machines/:machineRecordId/rhp-links', requirePortalAuth, async (req: AuthedRequest, res: Response) => {
+    const user = req.portalUser!;
+    if (!user.canConfirmRhpLink) {
+      res.status(403).json({
+        errorCode: 'INSUFFICIENT_PERMISSION' satisfies AuthErrorCode,
+        error: 'บทบาทของคุณไม่มีสิทธิ์จัดการหรือยืนยันการเชื่อมโยงสัญญา RHP',
+      });
+      return;
+    }
+
+    const machineRecordId = decodeURIComponent(String(req.params.machineRecordId || '')).trim();
+    try {
+      const result = await withAtomicLock(async () => {
+        ensureSeededBranches(serverState.machineTracking);
+        let rhpTransactions: RhpTransaction[] = [];
+
+        if (serverState.spreadsheetId) {
+          const bundle = await withSheetsAccess(req, async (accessToken) => {
+            const [sheetData, dbData] = await Promise.all([
+              readMachineTrackingFromSheets(accessToken, serverState.spreadsheetId!),
+              readAllDatabaseData(accessToken, serverState.spreadsheetId!, serverState.config),
+            ]);
+            return {
+              sheetData,
+              rhpTransactions: dbData.transactions.map((tx) =>
+                hydrateTransactionWithRiskControl(tx, dbData.auditLogs)
+              ),
+            };
+          });
+          serverState.machineTracking = mergeSheetMachineSnapshotWithLocal(bundle.sheetData);
+          rhpTransactions = bundle.rhpTransactions;
+        }
+
+        const outcome = manageMachineRhpLinkInSnapshot({
+          snapshot: serverState.machineTracking,
+          rhpTransactions,
+          actor: toMachineActorContext(user),
+          machineRecordId,
+          input: req.body as {
+            action: 'confirm_link' | 'mark_pending' | 'unlink';
+            rhpContractId?: string;
+            linkId?: string;
+            remarks?: string;
+          },
+        });
+
+        if (serverState.spreadsheetId) {
+          await withSheetsAccess(req, async (accessToken) => {
+            await applyMachineDeltaToSheetsWithRollback(
+              accessToken,
+              serverState.spreadsheetId!,
+              user.email,
+              outcome.delta,
+              outcome.nextSnapshot.branches
+            );
+          });
+        }
+
+        serverState.machineTracking = outcome.nextSnapshot;
+        saveServerState(serverState);
+        for (const entry of outcome.auditEntries) {
+          await recordSecurityAudit(entry, null);
+        }
+        return outcome;
+      });
+
+      res.json({
+        record: result.record,
+        linkEntry: result.linkEntry,
+        auditEntries: result.auditEntries,
+      });
+    } catch (err) {
+      sendRouteError(res, err, 'ไม่สามารถจัดการการเชื่อมโยงสัญญา RHP ได้', 400);
+    }
+  });
+
+  // Add Province + Branch to Branch_Master
+  app.post('/api/machines/branches', requirePortalAuth, async (req: AuthedRequest, res: Response) => {
+    const user = req.portalUser!;
+    if (!user.canRegisterMachine) {
+      res.status(403).json({
+        errorCode: 'INSUFFICIENT_PERMISSION' satisfies AuthErrorCode,
+        error: 'บทบาทของคุณไม่มีสิทธิ์เพิ่มข้อมูลสาขาและจังหวัด',
+      });
+      return;
+    }
+
+    try {
+      const body = req.body as { province?: string; branchName?: string };
+      const result = await withAtomicLock(async () => {
+        ensureSeededBranches(serverState.machineTracking);
+        if (serverState.spreadsheetId) {
+          const sheetData = await withSheetsAccess(req, async (accessToken) =>
+            readMachineTrackingFromSheets(accessToken, serverState.spreadsheetId!)
+          );
+          serverState.machineTracking = mergeSheetMachineSnapshotWithLocal(sheetData);
+        }
+
+        const outcome = addBranchMasterInSnapshot({
+          snapshot: serverState.machineTracking,
+          actor: toMachineActorContext(user),
+          province: String(body.province || ''),
+          branchName: String(body.branchName || ''),
+        });
+
+        if (serverState.spreadsheetId) {
+          await withSheetsAccess(req, async (accessToken) => {
+            await applyMachineDeltaToSheetsWithRollback(
+              accessToken,
+              serverState.spreadsheetId!,
+              user.email,
+              outcome.delta,
+              outcome.nextSnapshot.branches
+            );
+          });
+        }
+
+        serverState.machineTracking = outcome.nextSnapshot;
+        saveServerState(serverState);
+        for (const entry of outcome.auditEntries) {
+          await recordSecurityAudit(entry, null);
+        }
+        return outcome;
+      });
+
+      res.json({ branch: result.branch, branches: result.nextSnapshot.branches });
+    } catch (err) {
+      sendRouteError(res, err, 'ไม่สามารถเพิ่มข้อมูลสาขาได้', 400);
+    }
+  });
+
+  // Explicit Sync of Phase 2 worksheets to connected RHP_Restructuring_Database spreadsheet
+  app.post('/api/machines/sync-sheets', requirePortalAuth, async (req: AuthedRequest, res: Response) => {
+    const user = req.portalUser!;
+    if (!user.canRegisterMachine) {
+      res.status(403).json({
+        errorCode: 'INSUFFICIENT_PERMISSION' satisfies AuthErrorCode,
+        error: 'เฉพาะ Super Admin หรือ Risk Control เท่านั้นที่สามารถซิงก์ข้อมูลไปยัง Google Sheets ได้',
+      });
+      return;
+    }
+    if (!serverState.spreadsheetId) {
+      res.status(400).json({ error: 'ยังไม่ได้เชื่อมต่อฐานข้อมูล Google Sheets (RHP_Restructuring_Database)' });
+      return;
+    }
+
+    try {
+      await withAtomicLock(async () => {
+        ensureSeededBranches(serverState.machineTracking);
+        await withSheetsAccess(req, async (accessToken) => {
+          await syncFullMachineSnapshotToSheets(
+            accessToken,
+            serverState.spreadsheetId!,
+            serverState.machineTracking,
+            user.email
+          );
+        });
+      });
+      res.json({ ok: true });
+    } catch (err) {
+      sendRouteError(res, err, 'ไม่สามารถซิงก์ข้อมูลเครื่องจักรไปยัง Google Sheets ได้', 502);
     }
   });
 

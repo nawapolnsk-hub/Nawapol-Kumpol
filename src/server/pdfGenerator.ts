@@ -1,7 +1,13 @@
 import path from 'path';
 import PDFDocument from 'pdfkit';
-import type { AmortizationRow, RhpTransaction, SignatureNames } from '../types/rhp.ts';
+import type {
+  AmortizationRow,
+  RhpTransaction,
+  RiskControlReviewStatus,
+  SignatureNames,
+} from '../types/rhp.ts';
 import { formatTHB, formatPercent } from '../utils/rhpCalculator.ts';
+import { normalizeRiskControlStatus, RISK_CONTROL_STATUS_META } from '../utils/transactionLifecycle.ts';
 
 interface PdfPayload {
   transaction: RhpTransaction;
@@ -116,6 +122,62 @@ function fitText(
   return `${trimmed}...`;
 }
 
+function wrapMixedText(
+  doc: PDFKit.PDFDocument,
+  text: string,
+  maxWidth: number,
+  fontSize: number,
+  bold: boolean,
+  maxLines = 4
+): string[] {
+  const clean = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!clean) return [];
+  const words = clean.split(' ');
+  const lines: string[] = [];
+  let current = '';
+
+  const pushWrappedWord = (word: string) => {
+    let chunk = '';
+    for (const ch of word) {
+      const next = chunk + ch;
+      if (measureMixedWidth(doc, next, fontSize, bold) > maxWidth && chunk.length > 0) {
+        lines.push(chunk);
+        chunk = ch;
+      } else {
+        chunk = next;
+      }
+    }
+    return chunk;
+  };
+
+  for (const word of words) {
+    const candidate = current ? `${current} ${word}` : word;
+    if (measureMixedWidth(doc, candidate, fontSize, bold) <= maxWidth) {
+      current = candidate;
+    } else if (measureMixedWidth(doc, word, fontSize, bold) > maxWidth) {
+      if (current) {
+        lines.push(current);
+      }
+      current = pushWrappedWord(word);
+    } else {
+      if (current) {
+        lines.push(current);
+      }
+      current = word;
+    }
+  }
+  if (current) {
+    lines.push(current);
+  }
+
+  if (lines.length > maxLines) {
+    const truncated = lines.slice(0, maxLines);
+    truncated[maxLines - 1] = fitText(doc, truncated[maxLines - 1], maxWidth, fontSize, bold);
+    return truncated;
+  }
+  return lines;
+}
+
 function decodeLogoBuffer(dataUrl?: string | null): Buffer | null {
   if (!dataUrl || typeof dataUrl !== 'string') return null;
   const match = /^data:image\/(png|jpeg|jpg);base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl.trim());
@@ -160,23 +222,43 @@ export async function generateRhpPdfBuffer(payload: PdfPayload): Promise<Buffer>
       const contentWidth = pageWidth - marginL - marginR; // 515.28
 
       const tx = payload.transaction;
-      const isDraft = tx.transactionStatus !== 'Approved';
-      const logoBuffer = decodeLogoBuffer(payload.companyLogoDataUrl);
+      const rcStatus: RiskControlReviewStatus = normalizeRiskControlStatus(tx.riskControlStatus);
+      const rcMeta = RISK_CONTROL_STATUS_META[rcStatus];
+      const rcRemarks = String(tx.riskControlRemarks || '').trim();
+      const rcReviewedAt = String(tx.riskControlReviewedAt || tx.lastUpdated || tx.timestamp || '-').trim();
+      const rcReviewedBy =
+        tx.riskControlReviewedByName &&
+        tx.riskControlReviewedBy &&
+        tx.riskControlReviewedByName !== tx.riskControlReviewedBy
+          ? `${tx.riskControlReviewedByName} (${tx.riskControlReviewedBy})`
+          : String(tx.riskControlReviewedByName || tx.riskControlReviewedBy || tx.createdBy || '-').trim();
 
-      const drawWatermarkIfDraft = () => {
-        if (!isDraft) return;
-        doc.save();
-        doc.rotate(-35, { origin: [pageWidth / 2, pageHeight / 2] });
-        doc.opacity(0.08);
-        doc.font('LatinBold').fontSize(62).fillColor('#b45309');
-        doc.text('DRAFT', pageWidth / 2 - 115, pageHeight / 2 - 50, { lineBreak: false });
-        doc.font('ThaiBold').fontSize(20).fillColor('#b45309');
-        doc.text('ร่างเอกสาร - ยังไม่ได้รับอนุมัติ (Not Approved)', pageWidth / 2 - 185, pageHeight / 2 + 20, {
-          lineBreak: false,
-        });
-        doc.restore();
-        doc.opacity(1);
-      };
+      const rcColors =
+        rcStatus === 'Approved'
+          ? {
+              bg: '#ecfdf5',
+              border: '#10b981',
+              badgeBg: '#047857',
+              text: '#047857',
+              subText: '#065f46',
+            }
+          : rcStatus === 'Not Approved'
+            ? {
+                bg: '#fef2f2',
+                border: '#ef4444',
+                badgeBg: '#b91c1c',
+                text: '#b91c1c',
+                subText: '#991b1b',
+              }
+            : {
+                bg: '#fffbeb',
+                border: '#f59e0b',
+                badgeBg: '#b45309',
+                text: '#b45309',
+                subText: '#92400e',
+              };
+
+      const logoBuffer = decodeLogoBuffer(payload.companyLogoDataUrl);
 
       const drawTopContractBanner = (isFirstPage: boolean) => {
         if (isFirstPage) {
@@ -245,9 +327,7 @@ export async function generateRhpPdfBuffer(payload: PdfPayload): Promise<Buffer>
 
           // Right metadata box
           const boxX = pageWidth - marginR - boxW;
-          doc
-            .roundedRect(boxX, 28, boxW, 60, 4)
-            .fillAndStroke(isDraft ? '#fffbeb' : '#ecfdf5', isDraft ? '#f59e0b' : '#10b981');
+          doc.roundedRect(boxX, 28, boxW, 60, 4).fillAndStroke(rcColors.bg, rcColors.border);
 
           drawMixedText(doc, 'เลขที่สัญญา (RHP Contract ID):', boxX + 8, 33, {
             fontSize: 7.2,
@@ -264,15 +344,13 @@ export async function generateRhpPdfBuffer(payload: PdfPayload): Promise<Buffer>
           });
           drawMixedText(
             doc,
-            isDraft
-              ? 'สถานะ (Status): DRAFT (ยังไม่ได้รับอนุมัติ)'
-              : 'สถานะ (Status): APPROVED (อนุมัติแล้ว)',
+            `Risk Control: ${rcMeta.upperLabel}`,
             boxX + 8,
             70,
             {
               fontSize: 7.8,
               bold: true,
-              color: isDraft ? '#b45309' : '#047857',
+              color: rcColors.text,
             }
           );
 
@@ -294,14 +372,14 @@ export async function generateRhpPdfBuffer(payload: PdfPayload): Promise<Buffer>
           );
           drawMixedText(
             doc,
-            isDraft ? 'สถานะ (Status): DRAFT' : 'สถานะ (Status): APPROVED',
-            pageWidth - marginR - 140,
+            `Risk Control: ${rcMeta.upperLabel}`,
+            pageWidth - marginR - 155,
             40,
             {
               fontSize: 8,
               bold: true,
-              color: isDraft ? '#b45309' : '#047857',
-              width: 132,
+              color: rcColors.text,
+              width: 147,
               align: 'right',
             }
           );
@@ -309,10 +387,99 @@ export async function generateRhpPdfBuffer(payload: PdfPayload): Promise<Buffer>
       };
 
       // Page 1
-      drawWatermarkIfDraft();
       drawTopContractBanner(true);
 
-      let y = 104;
+      let y = 102;
+
+      // Prominent Top Block: RISK CONTROL REVIEW STATUS
+      const remarksLines = rcRemarks
+        ? wrapMixedText(doc, rcRemarks, contentWidth - 20, 8.2, false, 3)
+        : [];
+      const remarksBlockHeight = remarksLines.length > 0 ? 15 + remarksLines.length * 11.5 : 0;
+      const rcBannerHeight = 56 + remarksBlockHeight;
+
+      doc.roundedRect(marginL, y, contentWidth, rcBannerHeight, 4).fillAndStroke(rcColors.bg, rcColors.border);
+
+      // Left title
+      drawMixedText(doc, 'RISK CONTROL REVIEW STATUS', marginL + 10, y + 7, {
+        fontSize: 9.5,
+        bold: true,
+        color: '#0f2942',
+      });
+      drawMixedText(doc, 'สถานะการพิจารณาโดยฝ่ายควบคุมความเสี่ยง', marginL + 10, y + 19, {
+        fontSize: 8,
+        bold: true,
+        color: '#334155',
+      });
+
+      // Prominent status pill on right
+      const statusPillW = 198;
+      const statusPillX = marginL + contentWidth - statusPillW - 10;
+      doc
+        .roundedRect(statusPillX, y + 7, statusPillW, 26, 3)
+        .fill(rcColors.badgeBg);
+      drawMixedText(doc, rcMeta.upperLabel, statusPillX + 6, y + 9.5, {
+        fontSize: 10.5,
+        bold: true,
+        color: '#ffffff',
+        width: statusPillW - 12,
+        align: 'center',
+      });
+      drawMixedText(doc, rcMeta.thaiLabel, statusPillX + 6, y + 21.5, {
+        fontSize: 6.9,
+        bold: true,
+        color: '#ffffff',
+        width: statusPillW - 12,
+        align: 'center',
+      });
+
+      // Divider inside Risk Control Review Status block
+      doc
+        .moveTo(marginL + 10, y + 36)
+        .lineTo(marginL + contentWidth - 10, y + 36)
+        .lineWidth(0.5)
+        .strokeColor(rcColors.border)
+        .stroke();
+
+      // Metadata row: Latest Review Date/Time & Reviewed By
+      drawMixedText(
+        doc,
+        `วันที่และเวลาที่พิจารณาล่าสุด (Latest Review): ${rcReviewedAt} (Asia/Bangkok)`,
+        marginL + 10,
+        y + 40,
+        { fontSize: 7.4, color: '#334155' }
+      );
+      drawMixedText(
+        doc,
+        fitText(doc, `ผู้ดำเนินการพิจารณา (Reviewed By): ${rcReviewedBy}`, 245, 7.4, false),
+        marginL + contentWidth - 255,
+        y + 40,
+        {
+          fontSize: 7.4,
+          color: '#334155',
+          width: 245,
+          align: 'right',
+        }
+      );
+
+      // Conditional Review Remarks (strictly hidden if empty)
+      if (remarksLines.length > 0) {
+        drawMixedText(doc, 'Review Remarks (หมายเหตุประกอบการพิจารณา):', marginL + 10, y + 53, {
+          fontSize: 7.5,
+          bold: true,
+          color: rcColors.subText,
+        });
+        let remY = y + 64.5;
+        for (const line of remarksLines) {
+          drawMixedText(doc, line, marginL + 10, remY, {
+            fontSize: 8.2,
+            color: '#0f172a',
+          });
+          remY += 11.5;
+        }
+      }
+
+      y += rcBannerHeight + 10;
 
       // Section 1: Customer & Contract Information (Bilingual)
       doc.rect(marginL, y, contentWidth, 20).fill('#0f2942');
@@ -544,7 +711,6 @@ export async function generateRhpPdfBuffer(payload: PdfPayload): Promise<Buffer>
 
         if (y + rowHeight > bottomLimit) {
           doc.addPage();
-          drawWatermarkIfDraft();
           drawTopContractBanner(false);
           y = 66;
           y = drawTableHeader(y);
@@ -579,7 +745,6 @@ export async function generateRhpPdfBuffer(payload: PdfPayload): Promise<Buffer>
       // Totals Row
       if (y + 20 > bottomLimit) {
         doc.addPage();
-        drawWatermarkIfDraft();
         drawTopContractBanner(false);
         y = 66;
       }
@@ -608,7 +773,6 @@ export async function generateRhpPdfBuffer(payload: PdfPayload): Promise<Buffer>
       // Section 4: Approval and Authorization (Bilingual Signature Block)
       if (y + 145 > pageHeight - 46) {
         doc.addPage();
-        drawWatermarkIfDraft();
         drawTopContractBanner(false);
         y = 70;
       }

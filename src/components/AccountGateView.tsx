@@ -4,7 +4,6 @@ import {
   Ban,
   CheckCircle2,
   Clock,
-  KeyRound,
   LogOut,
   MailCheck,
   RefreshCw,
@@ -38,10 +37,6 @@ export function AccountGateView({
   const [displayName, setDisplayName] = useState(sessionStatus.displayName || '');
   const [department, setDepartment] = useState(sessionStatus.department || 'Risk Control Department');
   const [requestNote, setRequestNote] = useState(sessionStatus.requestNote || '');
-
-  // Initial Super Admin Setup token state
-  const [showInitialSetup, setShowInitialSetup] = useState(false);
-  const [setupToken, setSetupToken] = useState('');
 
   // MFA enrollment & verification state
   const [mfaEnrollData, setMfaEnrollData] = useState<MfaEnrollInitResponse | null>(null);
@@ -119,32 +114,6 @@ export function AccountGateView({
       await onRefreshSession();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'ไม่สามารถส่งคำขอเข้าใช้งานได้');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleInitialAdminSetup = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!setupToken.trim()) {
-      setError('กรุณาระบุ One-Time Setup Token ที่ได้จาก Backend Console');
-      return;
-    }
-    setBusy(true);
-    setError(null);
-    setNotice(null);
-    try {
-      await reloadFirebaseUserAndToken();
-      await apiClient.submitInitialAdminSetup({
-        setupToken: setupToken.trim(),
-        displayName: displayName.trim() || sessionStatus.email,
-      });
-      setNotice('แต่งตั้ง Super Admin หลักสำเร็จแล้ว กรุณาตั้งค่า MFA เพื่อเข้าสู่ระบบ');
-      setSetupToken('');
-      setShowInitialSetup(false);
-      await onRefreshSession();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'ไม่สามารถตั้งค่า Initial Super Admin ได้');
     } finally {
       setBusy(false);
     }
@@ -517,53 +486,6 @@ export function AccountGateView({
             </div>
           )}
 
-          {/* Optional Initial Super Admin Bootstrap Box (ONLY visible if no Super Admin exists AND email is verified) */}
-          {sessionStatus.initialSetupRequired &&
-            sessionStatus.emailVerified &&
-            sessionStatus.accountStatus !== 'Approved' && (
-              <div className="border-t border-slate-200 pt-4">
-                <button
-                  type="button"
-                  onClick={() => setShowInitialSetup((prev) => !prev)}
-                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-800 hover:underline"
-                >
-                  <KeyRound className="h-3.5 w-3.5" />
-                  {showInitialSetup
-                    ? 'ซ่อนแบบฟอร์ม Initial Super Admin Setup'
-                    : 'ตั้งค่าบัญชีนี้เป็น Super Admin หลักครั้งแรก (Initial Super Admin Setup)'}
-                </button>
-
-                {showInitialSetup && (
-                  <form
-                    onSubmit={(e) => void handleInitialAdminSetup(e)}
-                    className="mt-3 space-y-3 rounded-xl border border-amber-300 bg-amber-50 p-4"
-                  >
-                    <p className="text-xs leading-relaxed text-amber-950">
-                      ใช้สำหรับกำหนด Super Admin หลักคนแรกของระบบเท่านั้น (ใช้งานได้ 1 ครั้งและปิดถาวรอัตโนมัติ) กรุณากรอก One-Time Setup Token ที่แสดงใน Server Log ของ Backend
-                    </p>
-                    <div>
-                      <label className="block text-xs font-semibold text-amber-950">
-                        One-Time Setup Token
-                      </label>
-                      <input
-                        type="password"
-                        value={setupToken}
-                        onChange={(e) => setSetupToken(e.target.value)}
-                        placeholder="วาง Setup Token จาก Backend Console..."
-                        className="mt-1 w-full rounded-lg border border-amber-300 bg-white px-3 py-2 font-mono text-xs text-slate-900"
-                      />
-                    </div>
-                    <button
-                      type="submit"
-                      disabled={busy || !setupToken.trim()}
-                      className="whitespace-nowrap rounded-lg bg-amber-800 px-4 py-2 text-xs font-semibold text-white hover:bg-amber-900 disabled:opacity-50"
-                    >
-                      ยืนยันและแต่งตั้ง Super Admin หลัก
-                    </button>
-                  </form>
-                )}
-              </div>
-            )}
         </div>
       </main>
     </div>

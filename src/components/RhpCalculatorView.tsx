@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { ApiClientError, apiClient, type UserAuthProfile } from '../services/apiClient.ts';
 import {
+  ALL_RISK_CONTROL_STATUSES,
   DEFAULT_INTEREST_RATES,
   DOWN_PAYMENT_PRESETS,
   INSTALLMENT_PERIODS,
@@ -24,6 +25,7 @@ import {
   type InstallmentPeriod,
   type InterestMethod,
   type RhpTransaction,
+  type RiskControlReviewStatus,
   type SystemConfig,
 } from '../types/rhp.ts';
 import {
@@ -34,6 +36,10 @@ import {
   formatTHB,
 } from '../utils/rhpCalculator.ts';
 import { isDuplicateContractId } from '../utils/contractIdGenerator.ts';
+import {
+  canUserUpdateRiskControlStatus,
+  RISK_CONTROL_STATUS_META,
+} from '../utils/transactionLifecycle.ts';
 import { ConfirmationModal } from './ConfirmationModal.tsx';
 import { PdfPreviewModal } from './PdfPreviewModal.tsx';
 
@@ -89,6 +95,8 @@ export function RhpCalculatorView({
 
   const [arEditUnlocked, setArEditUnlocked] = useState(false);
   const [customDownPct, setCustomDownPct] = useState(false);
+  const [riskControlStatus, setRiskControlStatus] = useState<RiskControlReviewStatus>('Pending');
+  const [riskControlRemarks, setRiskControlRemarks] = useState('');
 
   const [savedRecord, setSavedRecord] = useState<{
     transaction: RhpTransaction;
@@ -166,8 +174,10 @@ export function RhpCalculatorView({
         rhpContractId,
         customer,
         financialInput,
+        riskControlStatus,
+        riskControlRemarks: riskControlRemarks.trim(),
       }),
-    [rhpContractId, customer, financialInput]
+    [rhpContractId, customer, financialInput, riskControlStatus, riskControlRemarks]
   );
 
   const isSavedAndSynced =
@@ -184,6 +194,7 @@ export function RhpCalculatorView({
       userProfile?.role === 'Super Admin' ||
       userProfile?.role === 'Risk Control'
   );
+  const canSetRiskControlStatus = canUserUpdateRiskControlStatus(userProfile?.role);
 
   const canSave =
     isPortalAuthenticated &&
@@ -206,6 +217,8 @@ export function RhpCalculatorView({
     setDuplicateReason('');
     setArEditUnlocked(false);
     setCustomDownPct(false);
+    setRiskControlStatus('Pending');
+    setRiskControlRemarks('');
     setFinancialInput({
       machineCost: 500000,
       processingFee: 20000,
@@ -299,6 +312,8 @@ export function RhpCalculatorView({
         financialInput,
         transactionStatus: targetStatus,
         duplicateReason: duplicateReason.trim() || undefined,
+        riskControlStatus: canSetRiskControlStatus ? riskControlStatus : 'Pending',
+        riskControlRemarks: canSetRiskControlStatus ? riskControlRemarks.trim() : '',
       });
 
       setSavedRecord({
@@ -310,7 +325,7 @@ export function RhpCalculatorView({
       await onTransactionSaved();
       setFeedback({
         type: 'success',
-        text: `บันทึกสัญญา ${res.transaction.rhpContractId} (สถานะ: ${res.transaction.transactionStatus}) ลง Google Sheets เรียบร้อยแล้ว`,
+        text: `บันทึกสัญญา ${res.transaction.rhpContractId} (สถานะเอกสาร: ${res.transaction.transactionStatus} · Risk Control: ${res.transaction.riskControlStatus || riskControlStatus}) ลง Google Sheets เรียบร้อยแล้ว`,
       });
     } catch (err) {
       if (err instanceof ApiClientError && err.errorCode === 'DUPLICATE_CONTRACT_ID') {
@@ -1043,6 +1058,105 @@ export function RhpCalculatorView({
               ))}
             </dl>
 
+            {/* Risk Control Review Status Selection before saving */}
+            <div className="mt-5 rounded-xl border border-slate-200 bg-slate-50/80 p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-xs font-semibold text-slate-900">
+                    สถานะการพิจารณาโดยฝ่าย Risk Control (Risk Control Review Status)
+                  </h3>
+                  <p className="mt-0.5 text-[11px] text-slate-500">
+                    ใช้กำหนดผลการพิจารณาก่อนส่งต่อเอกสาร PDF ให้ฝ่ายขายประสานงานลูกค้า (ค่าเริ่มต้นคือ Pending)
+                  </p>
+                </div>
+                <span
+                  className={`text-xs font-bold ${
+                    riskControlStatus === 'Approved'
+                      ? 'text-emerald-700'
+                      : riskControlStatus === 'Not Approved'
+                        ? 'text-red-700'
+                        : 'text-amber-700'
+                  }`}
+                >
+                  {RISK_CONTROL_STATUS_META[riskControlStatus].upperLabel}
+                </span>
+              </div>
+
+              {canSetRiskControlStatus ? (
+                <div className="mt-3 space-y-3">
+                  <div className="grid grid-cols-3 gap-2">
+                    {ALL_RISK_CONTROL_STATUSES.map((statusOption) => {
+                      const meta = RISK_CONTROL_STATUS_META[statusOption];
+                      const active = riskControlStatus === statusOption;
+                      const activeClass =
+                        statusOption === 'Approved'
+                          ? 'border-emerald-700 bg-emerald-700 text-white'
+                          : statusOption === 'Not Approved'
+                            ? 'border-red-700 bg-red-700 text-white'
+                            : 'border-amber-600 bg-amber-600 text-white';
+
+                      return (
+                        <button
+                          key={statusOption}
+                          type="button"
+                          onClick={() => setRiskControlStatus(statusOption)}
+                          className={`rounded-lg border px-2.5 py-2 text-center text-[11px] font-semibold transition-colors ${
+                            active
+                              ? activeClass
+                              : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+                          }`}
+                        >
+                          <div className="whitespace-nowrap">{meta.upperLabel}</div>
+                          <div className="mt-0.5 truncate text-[10px] font-normal opacity-90">
+                            {meta.shortThai}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <p className="text-[11px] text-slate-600">
+                    {RISK_CONTROL_STATUS_META[riskControlStatus].thaiLabel} —{' '}
+                    {RISK_CONTROL_STATUS_META[riskControlStatus].description}
+                  </p>
+
+                  <div>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label className="text-[11px] font-semibold text-slate-700">
+                        หมายเหตุผลการพิจารณา (Review Remarks — ไม่บังคับ)
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setRiskControlRemarks(RISK_CONTROL_STATUS_META[riskControlStatus].sampleRemark)
+                        }
+                        className="text-[11px] font-medium text-[#0F2942] underline hover:text-[#1E3A5F]"
+                      >
+                        ใช้ข้อความตัวอย่าง
+                      </button>
+                    </div>
+                    <textarea
+                      rows={2}
+                      maxLength={1000}
+                      value={riskControlRemarks}
+                      onChange={(e) => setRiskControlRemarks(e.target.value)}
+                      placeholder="เช่น ผ่านการพิจารณาตามเงื่อนไขที่เสนอ หรือ ระบุเหตุผลประกอบ..."
+                      className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 focus:border-[#0F2942] focus:outline-none"
+                    />
+                    {riskControlStatus === 'Not Approved' && !riskControlRemarks.trim() && (
+                      <p className="mt-1 text-[11px] text-amber-700">
+                        แนะนำให้ระบุหมายเหตุประกอบเมื่อเลือก Not Approved เพื่อความชัดเจนต่อฝ่ายขาย
+                      </p>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <p className="mt-2 text-[11px] text-slate-500">
+                  รายการใหม่จะถูกตั้งค่าเริ่มต้นเป็น Pending (อยู่ระหว่างการตรวจสอบหรือพิจารณา)
+                </p>
+              )}
+            </div>
+
             {/* Primary Save & Export Actions */}
             <div className="mt-6 space-y-2.5 border-t border-slate-200 pt-5">
               <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
@@ -1179,6 +1293,8 @@ export function RhpCalculatorView({
           `ยอด AR: ${formatTHB(calc.summary.ar)} THB`,
           `ค่างวดต่อเดือน: ${formatTHB(calc.summary.monthlyInstallment)} THB (${financialInput.installmentPeriod} งวด)`,
           `วิธีคิดดอกเบี้ย: ${financialInput.interestMethod} (${formatPercent(financialInput.interestRate, 2)})`,
+          `สถานะ Risk Control: ${RISK_CONTROL_STATUS_META[canSetRiskControlStatus ? riskControlStatus : 'Pending'].upperLabel} (${RISK_CONTROL_STATUS_META[canSetRiskControlStatus ? riskControlStatus : 'Pending'].thaiLabel})`,
+          ...(riskControlRemarks.trim() ? [`หมายเหตุ Risk Control: ${riskControlRemarks.trim()}`] : []),
         ]}
         tone={confirmSave?.status === 'Approved' ? 'primary' : 'primary'}
         busy={saving}

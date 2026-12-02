@@ -4,8 +4,21 @@ import type {
   AmortizationRow,
   AuditLogEntry,
   AuthErrorCode,
+  BranchMasterEntry,
   FinancialInput,
+  MachineCondition,
+  MachineIntakeType,
+  MachineLocationHistoryEntry,
+  MachineRecord,
+  MachineReturnHistoryEntry,
+  MachineRhpLinkEntry,
+  MachineStatus,
+  MachineStatusHistoryEntry,
+  MachineTrackingSnapshot,
+  RhpCandidateContractMatch,
   RhpTransaction,
+  RiskControlReviewStatus,
+  RiskControlStatusHistoryEntry,
   SheetsAuthMode,
   SignatureNames,
   SystemConfig,
@@ -19,6 +32,8 @@ export interface ApiClientErrorDetails {
   newContractId?: string;
   newTimestamp?: string;
   newTransactionDate?: string;
+  existingMachine?: MachineRecord;
+  returnHistory?: MachineReturnHistoryEntry[];
 }
 
 export class ApiClientError extends Error {
@@ -42,7 +57,7 @@ export class ApiClientError extends Error {
   }
 }
 
-type AuthScope = 'none' | 'portal' | 'sheets';
+type AuthScope = 'none' | 'portal' | 'sheets' | 'optional-sheets';
 
 let onUserDisabledCallback: ((message: string) => void) | null = null;
 
@@ -61,7 +76,7 @@ async function apiRequest<T>(
     ...((options.headers as Record<string, string>) || {}),
   };
 
-  if (authScope === 'portal' || authScope === 'sheets') {
+  if (authScope === 'portal' || authScope === 'sheets' || authScope === 'optional-sheets') {
     const idToken = await getFirebaseIdToken(false);
     if (!idToken) {
       throw new ApiClientError(
@@ -74,7 +89,10 @@ async function apiRequest<T>(
     headers.Authorization = `Bearer ${idToken}`;
   }
 
-  if (authScope === 'sheets') {
+  if (
+    authScope === 'sheets' ||
+    (authScope === 'optional-sheets' && sheetsOAuthManager.hasUsableSheetsAccess())
+  ) {
     const oauthState = sheetsOAuthManager.getState();
     if (oauthState.authMode !== 'service_account') {
       await sheetsOAuthManager.ensureValidAccessToken(false);
@@ -116,18 +134,22 @@ async function apiRequest<T>(
     newContractId?: string;
     newTimestamp?: string;
     newTransactionDate?: string;
+    existingMachine?: MachineRecord;
+    returnHistory?: MachineReturnHistoryEntry[];
   };
 
   if (!res.ok) {
     const errorCode: AuthErrorCode = data.errorCode || 'UNKNOWN_ERROR';
     const message = data.error || `เกิดข้อผิดพลาด (${res.status})`;
     const conflictDetails: ApiClientErrorDetails | undefined =
-      data.duplicateContractId || data.newContractId
+      data.duplicateContractId || data.newContractId || data.existingMachine
         ? {
             duplicateContractId: data.duplicateContractId,
             newContractId: data.newContractId,
             newTimestamp: data.newTimestamp,
             newTransactionDate: data.newTransactionDate,
+            existingMachine: data.existingMachine,
+            returnHistory: data.returnHistory,
           }
         : undefined;
 
@@ -158,7 +180,7 @@ async function apiRequest<T>(
     // 401 Google Sheets Access Token expired -> attempt single-flight refresh & retry once
     if (
       res.status === 401 &&
-      authScope === 'sheets' &&
+      (authScope === 'sheets' || authScope === 'optional-sheets') &&
       (errorCode === 'ACCESS_TOKEN_EXPIRED' || errorCode === 'INVALID_TOKEN') &&
       retryAttempt === 0
     ) {
@@ -205,6 +227,7 @@ export interface SheetsStatusResponse {
   serviceAccountEmail: string | null;
   offlineOAuthConfigured: boolean;
   initialSetupRequired?: boolean;
+  initialAdminEmailConfigured?: boolean;
   config: SystemConfig;
 }
 
@@ -237,9 +260,16 @@ export interface UserAuthProfile {
   canManageUsers?: boolean;
   canManageSettings?: boolean;
   canExportPdf?: boolean;
+  canRegisterMachine?: boolean;
+  canEditMachine?: boolean;
+  canConfirmRhpLink?: boolean;
+  canMoveMachine?: boolean;
+  canUpdateMachineStatus?: boolean;
+  canOverrideDuplicateMachine?: boolean;
   mfaRequired?: boolean;
   mfaEnrolled?: boolean;
   mfaVerified?: boolean;
+  isInitialSystemOwnerBootstrap?: boolean;
   authMode?: SheetsAuthMode;
   serviceAccountEmail?: string | null;
   offlineOAuthConfigured?: boolean;
@@ -282,6 +312,9 @@ export interface SessionStatusResponse
   mfaVerified: boolean;
   canAccessPortal: boolean;
   initialSetupRequired: boolean;
+  initialAdminEmailConfigured?: boolean;
+  isInitialSystemOwnerBootstrap?: boolean;
+  initialSetupJustCompleted?: boolean;
 }
 
 export interface MfaEnrollInitResponse {
@@ -296,6 +329,7 @@ export interface AdminUsersResponse {
   users: UserPermissionEntry[];
   userAuditLogs: AuditLogEntry[];
   initialSetupCompleted: boolean;
+  primarySuperAdminEmail?: string | null;
 }
 
 export interface ReserveContractResponse {
@@ -336,10 +370,10 @@ export const apiClient = {
       'portal'
     ),
 
-  submitInitialAdminSetup: (payload: { setupToken: string; displayName?: string }) =>
+  confirmInitialSuperAdmin: () =>
     apiRequest<{ ok: boolean; user: UserPermissionEntry }>(
       '/api/auth/initial-admin-setup',
-      { method: 'POST', body: JSON.stringify(payload) },
+      { method: 'POST', body: JSON.stringify({}) },
       'portal'
     ),
 
@@ -365,6 +399,8 @@ export const apiClient = {
       reviewNote?: string;
       canOverrideAr?: boolean;
       canDelete?: boolean;
+      canUpdateMachineStatus?: boolean;
+      mfaCode?: string;
     }
   ) =>
     apiRequest<{ user: UserPermissionEntry; auditEntry: AuditLogEntry }>(
@@ -418,6 +454,8 @@ export const apiClient = {
     financialInput: FinancialInput;
     transactionStatus: TransactionStatus;
     duplicateReason?: string;
+    riskControlStatus?: RiskControlReviewStatus;
+    riskControlRemarks?: string;
   }) =>
     apiRequest<{
       transaction: RhpTransaction;
@@ -428,6 +466,41 @@ export const apiClient = {
       { method: 'POST', body: JSON.stringify(payload) },
       'sheets'
     ),
+
+  updateRiskControlStatus: (
+    contractId: string,
+    payload: {
+      status: RiskControlReviewStatus;
+      remarks: string;
+    }
+  ) =>
+    apiRequest<{
+      transaction: RhpTransaction;
+      review: {
+        currentStatus: RiskControlReviewStatus;
+        remarks: string;
+        reviewedAt: string;
+        reviewedBy: string;
+        reviewedByName?: string;
+        history: RiskControlStatusHistoryEntry[];
+      };
+      auditEntry: AuditLogEntry;
+    }>(
+      `/api/contracts/${encodeURIComponent(contractId)}/risk-control-status`,
+      { method: 'POST', body: JSON.stringify(payload) },
+      'sheets'
+    ),
+
+  getRiskControlHistory: (contractId: string) =>
+    apiRequest<{
+      contractId: string;
+      currentStatus: RiskControlReviewStatus;
+      remarks: string;
+      reviewedAt: string;
+      reviewedBy: string;
+      reviewedByName?: string;
+      history: RiskControlStatusHistoryEntry[];
+    }>(`/api/contracts/${encodeURIComponent(contractId)}/risk-control-history`, {}, 'portal'),
 
   updateTransaction: (
     contractId: string,
@@ -522,4 +595,159 @@ export const apiClient = {
       `${payload.transaction.rhpContractId.trim().replace(/[\s-]+/g, '_')}_${payload.transaction.transactionDate.replace(/-/g, '')}.pdf`;
     return { blob, filename };
   },
+
+  // Phase 2: Machine Tracking & Repossession Management
+  getMachines: () =>
+    apiRequest<{
+      snapshot: MachineTrackingSnapshot;
+      syncedToSheets: boolean;
+      spreadsheetConnected: boolean;
+      machineAuditLogs: AuditLogEntry[];
+    }>('/api/machines', {}, 'optional-sheets'),
+
+  lookupMachineAndRhp: (params: {
+    serial?: string;
+    customerId?: string;
+    originalContractNumber?: string;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params.serial) qs.set('serial', params.serial);
+    if (params.customerId) qs.set('customerId', params.customerId);
+    if (params.originalContractNumber) {
+      qs.set('originalContractNumber', params.originalContractNumber);
+    }
+    return apiRequest<{
+      exactMachineMatch: MachineRecord | null;
+      returnHistory: MachineReturnHistoryEntry[];
+      candidateRhpContracts: RhpCandidateContractMatch[];
+    }>(`/api/machines/lookup?${qs.toString()}`, {}, 'optional-sheets');
+  },
+
+  registerMachine: (payload: {
+    mode?: 'create' | 'repeat_return';
+    targetMachineRecordId?: string;
+    duplicateOverride?: boolean;
+    duplicateOverrideReason?: string;
+    intakeType: MachineIntakeType;
+    customerId: string;
+    customerName: string;
+    machineSerialNumber: string;
+    machineModel: string;
+    brand: string;
+    originalContractNumber: string;
+    actualDateReceived: string;
+    receivedBy: string;
+    machineCondition: MachineCondition;
+    province: string;
+    branch: string;
+    remarks?: string;
+    rhpLinkAction?: 'none' | 'pending_confirmation' | 'confirm_link';
+    selectedRhpContracts?: Array<{
+      rhpContractId: string;
+      linkAction?: 'pending_confirmation' | 'confirm_link';
+      remarks?: string;
+    }>;
+  }) =>
+    apiRequest<{
+      record: MachineRecord;
+      intakeEvent: MachineReturnHistoryEntry;
+      locationEvent: MachineLocationHistoryEntry;
+      statusEvent: MachineStatusHistoryEntry;
+      createdLinks: MachineRhpLinkEntry[];
+      auditEntries: AuditLogEntry[];
+    }>('/api/machines/register', { method: 'POST', body: JSON.stringify(payload) }, 'optional-sheets'),
+
+  updateMachineMetadata: (
+    machineRecordId: string,
+    payload: {
+      machineModel?: string;
+      brand?: string;
+      customerId?: string;
+      customerName?: string;
+      originalContractNumber?: string;
+      latestCondition?: MachineCondition;
+      remarks?: string;
+      editReason: string;
+    }
+  ) =>
+    apiRequest<{
+      record: MachineRecord;
+      auditEntries: AuditLogEntry[];
+    }>(
+      `/api/machines/${encodeURIComponent(machineRecordId)}`,
+      { method: 'PUT', body: JSON.stringify(payload) },
+      'optional-sheets'
+    ),
+
+  moveMachineLocation: (
+    machineRecordId: string,
+    payload: {
+      toProvince: string;
+      toBranch: string;
+      movedAt?: string;
+      movementReason: string;
+      movedBy: string;
+      receivedBy: string;
+      remarks?: string;
+      correctionOfMovementId?: string;
+    }
+  ) =>
+    apiRequest<{
+      record: MachineRecord;
+      movement: MachineLocationHistoryEntry;
+      auditEntries: AuditLogEntry[];
+    }>(
+      `/api/machines/${encodeURIComponent(machineRecordId)}/move`,
+      { method: 'POST', body: JSON.stringify(payload) },
+      'optional-sheets'
+    ),
+
+  changeMachineStatus: (
+    machineRecordId: string,
+    payload: {
+      newStatus: MachineStatus;
+      reason: string;
+    }
+  ) =>
+    apiRequest<{
+      record: MachineRecord;
+      statusEntry: MachineStatusHistoryEntry;
+      auditEntries: AuditLogEntry[];
+    }>(
+      `/api/machines/${encodeURIComponent(machineRecordId)}/status`,
+      { method: 'POST', body: JSON.stringify(payload) },
+      'optional-sheets'
+    ),
+
+  manageMachineRhpLink: (
+    machineRecordId: string,
+    payload: {
+      action: 'confirm_link' | 'mark_pending' | 'unlink';
+      rhpContractId?: string;
+      linkId?: string;
+      remarks?: string;
+    }
+  ) =>
+    apiRequest<{
+      record: MachineRecord;
+      linkEntry: MachineRhpLinkEntry;
+      auditEntries: AuditLogEntry[];
+    }>(
+      `/api/machines/${encodeURIComponent(machineRecordId)}/rhp-links`,
+      { method: 'POST', body: JSON.stringify(payload) },
+      'optional-sheets'
+    ),
+
+  addBranchMaster: (payload: { province: string; branchName: string }) =>
+    apiRequest<{
+      branch: BranchMasterEntry;
+      branches: BranchMasterEntry[];
+    }>(
+      '/api/machines/branches',
+      { method: 'POST', body: JSON.stringify(payload) },
+      'optional-sheets'
+    ),
+
+  syncMachinesToSheets: () =>
+    apiRequest<{ ok: boolean }>('/api/machines/sync-sheets', { method: 'POST' }, 'sheets'),
 };

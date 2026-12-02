@@ -2,20 +2,25 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
   AlertTriangle,
+  ArrowRightLeft,
   BarChart3,
   Bell,
   Building2,
   Calculator,
+  CheckCircle2,
   ChevronDown,
   ClipboardCheck,
   Database,
   History,
   LogOut,
+  MapPin,
   Menu,
+  PlusCircle,
   RefreshCw,
   Settings,
   Shield,
   Table2,
+  Truck,
   User as UserIcon,
   UserCheck,
   Users,
@@ -25,6 +30,11 @@ import { AccountGateView } from './components/AccountGateView.tsx';
 import { ApprovalCenterView } from './components/ApprovalCenterView.tsx';
 import { AuditLogView } from './components/AuditLogView.tsx';
 import { DashboardView } from './components/DashboardView.tsx';
+import { MachineDatabaseView } from './components/MachineDatabaseView.tsx';
+import { MachineDetailModal, type MachineDetailTab } from './components/MachineDetailModal.tsx';
+import { MachineLocationDashboardView } from './components/MachineLocationDashboardView.tsx';
+import { MachineMovementHistoryView } from './components/MachineMovementHistoryView.tsx';
+import { MachineRegisterView } from './components/MachineRegisterView.tsx';
 import { PortalLoginView } from './components/PortalLoginView.tsx';
 import { RhpCalculatorView } from './components/RhpCalculatorView.tsx';
 import { SheetsSetupModal } from './components/SheetsSetupModal.tsx';
@@ -55,6 +65,8 @@ import type {
   AmortizationRow,
   AuditLogEntry,
   ConnectionStatus,
+  MachineLocationHistoryEntry,
+  MachineTrackingSnapshot,
   RhpTransaction,
   SystemConfig,
 } from './types/rhp.ts';
@@ -64,10 +76,24 @@ type PageId =
   | 'calculator'
   | 'database'
   | 'approval'
+  | 'machine-dashboard'
+  | 'machine-database'
+  | 'machine-register'
+  | 'machine-movements'
   | 'user-approval'
   | 'users'
   | 'audit'
   | 'settings';
+
+const EMPTY_MACHINE_SNAPSHOT: MachineTrackingSnapshot = {
+  records: [],
+  returnHistory: [],
+  locationHistory: [],
+  rhpLinks: [],
+  statusHistory: [],
+  branches: [],
+  runningNumbers: {},
+};
 
 const DEFAULT_CONFIG: SystemConfig = {
   contractIdPrefix: 'RHP',
@@ -106,6 +132,15 @@ export default function App() {
   const [authLoading, setAuthLoading] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [initialSetupRequired, setInitialSetupRequired] = useState(false);
+  const [initialAdminEmailConfigured, setInitialAdminEmailConfigured] = useState(false);
+  const [initialSetupSuccessInfo, setInitialSetupSuccessInfo] = useState<{
+    email: string;
+    role: string;
+    accountStatus: string;
+  } | null>(null);
+  const [isInitialSystemOwnerBootstrap, setIsInitialSystemOwnerBootstrap] = useState(false);
+  const [confirmingInitialAdmin, setConfirmingInitialAdmin] = useState(false);
+  const [initialSetupActionError, setInitialSetupActionError] = useState<string | null>(null);
   const [sessionStatus, setSessionStatus] = useState<SessionStatusResponse | null>(null);
   const [sessionLoading, setSessionLoading] = useState(false);
   const [userProfile, setUserProfile] = useState<UserAuthProfile | null>(null);
@@ -137,6 +172,17 @@ export default function App() {
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
   const [dbLoading, setDbLoading] = useState(false);
 
+  // Phase 2: Machine Tracking & Repossession Management state
+  const [machineSnapshot, setMachineSnapshot] =
+    useState<MachineTrackingSnapshot>(EMPTY_MACHINE_SNAPSHOT);
+  const [machineAuditLogs, setMachineAuditLogs] = useState<AuditLogEntry[]>([]);
+  const [machineLoading, setMachineLoading] = useState(false);
+  const [selectedMachineId, setSelectedMachineId] = useState<string | null>(null);
+  const [selectedMachineInitialTab, setSelectedMachineInitialTab] =
+    useState<MachineDetailTab>('overview');
+  const [selectedCorrectionTarget, setSelectedCorrectionTarget] =
+    useState<MachineLocationHistoryEntry | null>(null);
+
   const handleSignOut = useCallback(async () => {
     setNotificationsOpen(false);
     setProfileMenuOpen(false);
@@ -146,10 +192,16 @@ export default function App() {
     setAuthError(null);
     setSessionStatus(null);
     setUserProfile(null);
+    setInitialSetupSuccessInfo(null);
+    setIsInitialSystemOwnerBootstrap(false);
+    setInitialSetupActionError(null);
     setPendingUserCount(0);
     setTransactions([]);
     setSchedulesByContract({});
     setAuditLogs([]);
+    setMachineSnapshot(EMPTY_MACHINE_SNAPSHOT);
+    setMachineAuditLogs([]);
+    setSelectedMachineId(null);
     setActivePage('dashboard');
   }, []);
 
@@ -183,6 +235,7 @@ export default function App() {
       const status = await apiClient.getSheetsStatus();
       setConfig(status.config);
       setInitialSetupRequired(Boolean(status.initialSetupRequired));
+      setInitialAdminEmailConfigured(Boolean(status.initialAdminEmailConfigured));
       sheetsOAuthManager.setServerMetadata({
         authMode: status.authMode,
         serviceAccountEmail: status.serviceAccountEmail,
@@ -204,10 +257,13 @@ export default function App() {
       if (!portalUser) {
         setSessionStatus(null);
         setUserProfile(null);
+        setIsInitialSystemOwnerBootstrap(false);
         setPendingUserCount(0);
         setTransactions([]);
         setSchedulesByContract({});
         setAuditLogs([]);
+        setMachineSnapshot(EMPTY_MACHINE_SNAPSHOT);
+        setMachineAuditLogs([]);
         return;
       }
 
@@ -217,6 +273,17 @@ export default function App() {
         session = await apiClient.getSessionStatus();
         setSessionStatus(session);
         setInitialSetupRequired(Boolean(session.initialSetupRequired));
+        setIsInitialSystemOwnerBootstrap(Boolean(session.isInitialSystemOwnerBootstrap));
+        if (session.initialAdminEmailConfigured !== undefined) {
+          setInitialAdminEmailConfigured(Boolean(session.initialAdminEmailConfigured));
+        }
+        if (session.initialSetupJustCompleted) {
+          setInitialSetupSuccessInfo({
+            email: session.email,
+            role: session.role,
+            accountStatus: session.accountStatus,
+          });
+        }
       } finally {
         setSessionLoading(false);
       }
@@ -224,10 +291,13 @@ export default function App() {
       // Gate: Do NOT load internal profile, Google Sheets data, or admin lists until verified + approved + MFA passed
       if (!session.canAccessPortal) {
         setUserProfile(null);
+        setIsInitialSystemOwnerBootstrap(false);
         setPendingUserCount(0);
         setTransactions([]);
         setSchedulesByContract({});
         setAuditLogs([]);
+        setMachineSnapshot(EMPTY_MACHINE_SNAPSHOT);
+        setMachineAuditLogs([]);
         return;
       }
 
@@ -311,6 +381,18 @@ export default function App() {
       } else {
         setAuditLogs([]);
       }
+
+      // Load Phase 2 Machine Tracking snapshot (works both with and without Google Sheets connected)
+      setMachineLoading(true);
+      try {
+        const machineRes = await apiClient.getMachines();
+        setMachineSnapshot(machineRes.snapshot);
+        setMachineAuditLogs(machineRes.machineAuditLogs);
+      } catch {
+        // Keep current machine snapshot if momentarily unavailable
+      } finally {
+        setMachineLoading(false);
+      }
     } catch (err) {
       if (err instanceof ApiClientError && err.errorCode === 'USER_DISABLED') {
         return;
@@ -321,6 +403,30 @@ export default function App() {
       }));
     }
   }, []);
+
+  const refreshMachinesOnly = useCallback(async () => {
+    setMachineLoading(true);
+    try {
+      const machineRes = await apiClient.getMachines();
+      setMachineSnapshot(machineRes.snapshot);
+      setMachineAuditLogs(machineRes.machineAuditLogs);
+    } finally {
+      setMachineLoading(false);
+    }
+  }, []);
+
+  const openMachineDetail = useCallback(
+    (
+      machineRecordId: string,
+      initialTab: MachineDetailTab = 'overview',
+      correctionTarget: MachineLocationHistoryEntry | null = null
+    ) => {
+      setSelectedMachineId(machineRecordId);
+      setSelectedMachineInitialTab(initialTab);
+      setSelectedCorrectionTarget(correctionTarget);
+    },
+    []
+  );
 
   useEffect(() => {
     void loadWorkspaceStatusAndData();
@@ -366,6 +472,31 @@ export default function App() {
       );
     } finally {
       setAuthLoading(false);
+    }
+  };
+
+  const handleConfirmInitialSuperAdmin = async () => {
+    if (confirmingInitialAdmin) return;
+    setConfirmingInitialAdmin(true);
+    setInitialSetupActionError(null);
+    try {
+      const res = await apiClient.confirmInitialSuperAdmin();
+      setInitialSetupSuccessInfo({
+        email: res.user.email,
+        role: res.user.role,
+        accountStatus: res.user.accountStatus,
+      });
+      setIsInitialSystemOwnerBootstrap(false);
+      setInitialSetupRequired(false);
+      await loadWorkspaceStatusAndData();
+    } catch (err) {
+      setInitialSetupActionError(
+        err instanceof Error
+          ? err.message
+          : 'ไม่สามารถยืนยันการตั้งค่า Super Admin หลักได้ กรุณาลองใหม่อีกครั้ง'
+      );
+    } finally {
+      setConfirmingInitialAdmin(false);
     }
   };
 
@@ -500,11 +631,15 @@ export default function App() {
   const canCreateContract = Boolean(
     userProfile?.canCreateContract || isSuperAdmin || userRole === 'Risk Control'
   );
+  const canRegisterMachine = Boolean(
+    userProfile?.canRegisterMachine || isSuperAdmin || userRole === 'Risk Control'
+  );
   const canViewAudit = isSuperAdmin || userRole === 'Approver' || canApprove;
 
   const navItems = useMemo(() => {
     const all: Array<{
       id: PageId;
+      section: 'phase1' | 'machine' | 'admin';
       label: string;
       subtitle: string;
       icon: typeof BarChart3;
@@ -512,6 +647,7 @@ export default function App() {
     }> = [
       {
         id: 'dashboard',
+        section: 'phase1',
         label: 'Dashboard',
         subtitle: 'ภาพรวมข้อมูลและสถิติ',
         icon: BarChart3,
@@ -519,6 +655,7 @@ export default function App() {
       },
       {
         id: 'calculator',
+        section: 'phase1',
         label: 'RHP Calculator',
         subtitle: 'คำนวณและจัดทำสัญญา',
         icon: Calculator,
@@ -526,6 +663,7 @@ export default function App() {
       },
       {
         id: 'database',
+        section: 'phase1',
         label: 'Contract Database',
         subtitle: 'ฐานข้อมูลรายการสัญญา',
         icon: Table2,
@@ -533,13 +671,47 @@ export default function App() {
       },
       {
         id: 'approval',
+        section: 'phase1',
         label: 'Approval Center',
         subtitle: 'ตรวจสอบและอนุมัติสัญญา',
         icon: ClipboardCheck,
         visible: canApprove,
       },
       {
+        id: 'machine-dashboard',
+        section: 'machine',
+        label: 'Machine Location Dashboard',
+        subtitle: 'ติดตามสถานที่ตั้งเครื่องจักร',
+        icon: MapPin,
+        visible: true,
+      },
+      {
+        id: 'machine-database',
+        section: 'machine',
+        label: 'Machine Database',
+        subtitle: 'ฐานข้อมูลเครื่องจักรยึด/รับคืน',
+        icon: Truck,
+        visible: true,
+      },
+      {
+        id: 'machine-register',
+        section: 'machine',
+        label: 'Register Repossessed Machine',
+        subtitle: 'ลงทะเบียนเครื่องจักรยึดคืน/รับคืน',
+        icon: PlusCircle,
+        visible: canRegisterMachine,
+      },
+      {
+        id: 'machine-movements',
+        section: 'machine',
+        label: 'Machine Movement History',
+        subtitle: 'ประวัติการเคลื่อนย้ายเครื่องจักร',
+        icon: ArrowRightLeft,
+        visible: true,
+      },
+      {
         id: 'user-approval',
+        section: 'admin',
         label: 'User Approval Center',
         subtitle: 'ตรวจสอบและอนุมัติผู้สมัคร',
         icon: UserCheck,
@@ -547,6 +719,7 @@ export default function App() {
       },
       {
         id: 'users',
+        section: 'admin',
         label: 'User Management',
         subtitle: 'จัดการบัญชีและสิทธิ์ RBAC',
         icon: Users,
@@ -554,6 +727,7 @@ export default function App() {
       },
       {
         id: 'audit',
+        section: 'admin',
         label: 'Audit Log',
         subtitle: 'ประวัติการดำเนินการ',
         icon: History,
@@ -561,6 +735,7 @@ export default function App() {
       },
       {
         id: 'settings',
+        section: 'admin',
         label: 'System Settings',
         subtitle: 'ตั้งค่าและจัดการระบบ',
         icon: Settings,
@@ -568,7 +743,7 @@ export default function App() {
       },
     ];
     return all.filter((item) => item.visible);
-  }, [canApprove, canCreateContract, canViewAudit, isSuperAdmin]);
+  }, [canApprove, canCreateContract, canRegisterMachine, canViewAudit, isSuperAdmin]);
 
   // Keep activePage valid if RBAC profile updates
   useEffect(() => {
@@ -593,6 +768,22 @@ export default function App() {
     approval: {
       title: 'Approval Center',
       subtitle: 'ระบบตรวจสอบและอนุมัติรายการปรับโครงสร้างหนี้',
+    },
+    'machine-dashboard': {
+      title: 'Machine Location Dashboard',
+      subtitle: 'Dashboard ติดตามสถานที่ตั้งและสถานะเครื่องจักรยึดคืน / ส่งคืน',
+    },
+    'machine-database': {
+      title: 'Machine Database',
+      subtitle: 'ฐานข้อมูลเครื่องจักรยึดคืนและรับคืน (แยกสถานะอิสระจากสัญญา RHP)',
+    },
+    'machine-register': {
+      title: 'Register Repossessed Machine',
+      subtitle: 'ลงทะเบียนเครื่องจักรยึดคืนและรับคืนจากลูกค้า',
+    },
+    'machine-movements': {
+      title: 'Machine Movement History',
+      subtitle: 'ประวัติการเคลื่อนย้ายเครื่องจักร (Append-Only Province / Branch)',
     },
     'user-approval': {
       title: 'User Approval Center',
@@ -739,6 +930,7 @@ export default function App() {
         companyLogoDataUrl={config.companyLogoDataUrl}
         companyName={config.companyName}
         initialSetupRequired={initialSetupRequired}
+        initialAdminEmailConfigured={initialAdminEmailConfigured}
         authLoading={authLoading}
         authError={authError}
         onGoogleSignIn={handleGoogleSignIn}
@@ -812,54 +1004,71 @@ export default function App() {
           </p>
         </div>
 
-        {/* RBAC Main Navigation Menu (Up to 7 Items) */}
-        <nav className="flex-1 space-y-1 p-3.5" aria-label="เมนูหลัก">
-          {navItems.map((item) => {
-            const Icon = item.icon;
-            const active = activePage === item.id;
+        {/* RBAC Main Navigation Menu with Phase 2 Machine Tracking Center */}
+        <nav className="flex-1 space-y-4 overflow-y-auto p-3.5" aria-label="เมนูหลัก">
+          {(
+            [
+              { key: 'phase1', title: 'RHP Restructuring Center' },
+              { key: 'machine', title: 'Machine Tracking Center' },
+              { key: 'admin', title: 'Administration & Audit' },
+            ] as const
+          ).map((group) => {
+            const items = navItems.filter((item) => item.section === group.key);
+            if (items.length === 0) return null;
             return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setActivePage(item.id)}
-                className={`flex w-full items-center justify-between gap-2.5 rounded-lg px-3 py-2.5 text-left transition-colors ${
-                  active
-                    ? 'bg-[#0F2942] text-white'
-                    : 'text-slate-700 hover:bg-slate-100 hover:text-slate-900'
-                }`}
-              >
-                <span className="flex min-w-0 items-center gap-3">
-                  <Icon className="h-4 w-4 shrink-0" />
-                  <span className="min-w-0">
-                    <span className="block truncate text-xs font-semibold">{item.label}</span>
-                    <span
-                      className={`block truncate text-[10px] ${
-                        active ? 'text-slate-200' : 'text-slate-500'
+              <div key={group.key} className="space-y-1">
+                <p className="px-2.5 text-[10px] font-bold tracking-wider text-slate-400 uppercase">
+                  {group.title}
+                </p>
+                {items.map((item) => {
+                  const Icon = item.icon;
+                  const active = activePage === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => setActivePage(item.id)}
+                      className={`flex w-full items-center justify-between gap-2.5 rounded-lg px-3 py-2 text-left transition-colors ${
+                        active
+                          ? 'bg-[#0F2942] text-white'
+                          : 'text-slate-700 hover:bg-slate-100 hover:text-slate-900'
                       }`}
                     >
-                      {item.subtitle}
-                    </span>
-                  </span>
-                </span>
-                {item.id === 'approval' && pendingDraftCount > 0 && (
-                  <span
-                    className={`shrink-0 font-mono text-[11px] font-bold tabular-nums ${
-                      active ? 'text-amber-200' : 'text-amber-700'
-                    }`}
-                  >
-                    {pendingDraftCount}
-                  </span>
-                )}
-                {item.id === 'user-approval' && pendingUserCount > 0 && (
-                  <span
-                    className={`shrink-0 font-mono text-[11px] font-bold tabular-nums ${
-                      active ? 'text-amber-200' : 'text-amber-700'
-                    }`}
-                  >
-                    {pendingUserCount}
-                  </span>
-                )}
-              </button>
+                      <span className="flex min-w-0 items-center gap-2.5">
+                        <Icon className="h-4 w-4 shrink-0" />
+                        <span className="min-w-0">
+                          <span className="block truncate text-xs font-semibold">{item.label}</span>
+                          <span
+                            className={`block truncate text-[10px] ${
+                              active ? 'text-slate-200' : 'text-slate-500'
+                            }`}
+                          >
+                            {item.subtitle}
+                          </span>
+                        </span>
+                      </span>
+                      {item.id === 'approval' && pendingDraftCount > 0 && (
+                        <span
+                          className={`shrink-0 font-mono text-[11px] font-bold tabular-nums ${
+                            active ? 'text-amber-200' : 'text-amber-700'
+                          }`}
+                        >
+                          {pendingDraftCount}
+                        </span>
+                      )}
+                      {item.id === 'user-approval' && pendingUserCount > 0 && (
+                        <span
+                          className={`shrink-0 font-mono text-[11px] font-bold tabular-nums ${
+                            active ? 'text-amber-200' : 'text-amber-700'
+                          }`}
+                        >
+                          {pendingUserCount}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
             );
           })}
         </nav>
@@ -922,46 +1131,65 @@ export default function App() {
               </p>
             </div>
 
-            <nav className="flex-1 space-y-1 overflow-y-auto p-3.5">
-              {navItems.map((item) => {
-                const Icon = item.icon;
-                const active = activePage === item.id;
+            <nav className="flex-1 space-y-4 overflow-y-auto p-3.5">
+              {(
+                [
+                  { key: 'phase1', title: 'RHP Restructuring Center' },
+                  { key: 'machine', title: 'Machine Tracking Center' },
+                  { key: 'admin', title: 'Administration & Audit' },
+                ] as const
+              ).map((group) => {
+                const items = navItems.filter((item) => item.section === group.key);
+                if (items.length === 0) return null;
                 return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => {
-                      setActivePage(item.id);
-                      setMobileMenuOpen(false);
-                    }}
-                    className={`flex w-full items-center justify-between gap-2.5 rounded-lg px-3 py-2.5 text-left ${
-                      active ? 'bg-[#0F2942] text-white' : 'text-slate-700 hover:bg-slate-100'
-                    }`}
-                  >
-                    <span className="flex min-w-0 items-center gap-3">
-                      <Icon className="h-4 w-4 shrink-0" />
-                      <span className="min-w-0">
-                        <span className="block truncate text-xs font-semibold">{item.label}</span>
-                        <span
-                          className={`block truncate text-[10px] ${
-                            active ? 'text-slate-200' : 'text-slate-500'
+                  <div key={group.key} className="space-y-1">
+                    <p className="px-2.5 text-[10px] font-bold tracking-wider text-slate-400 uppercase">
+                      {group.title}
+                    </p>
+                    {items.map((item) => {
+                      const Icon = item.icon;
+                      const active = activePage === item.id;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => {
+                            setActivePage(item.id);
+                            setMobileMenuOpen(false);
+                          }}
+                          className={`flex w-full items-center justify-between gap-2.5 rounded-lg px-3 py-2 text-left ${
+                            active ? 'bg-[#0F2942] text-white' : 'text-slate-700 hover:bg-slate-100'
                           }`}
                         >
-                          {item.subtitle}
-                        </span>
-                      </span>
-                    </span>
-                    {item.id === 'approval' && pendingDraftCount > 0 && (
-                      <span className="font-mono text-[11px] font-bold tabular-nums">
-                        {pendingDraftCount}
-                      </span>
-                    )}
-                    {item.id === 'user-approval' && pendingUserCount > 0 && (
-                      <span className="font-mono text-[11px] font-bold tabular-nums">
-                        {pendingUserCount}
-                      </span>
-                    )}
-                  </button>
+                          <span className="flex min-w-0 items-center gap-2.5">
+                            <Icon className="h-4 w-4 shrink-0" />
+                            <span className="min-w-0">
+                              <span className="block truncate text-xs font-semibold">
+                                {item.label}
+                              </span>
+                              <span
+                                className={`block truncate text-[10px] ${
+                                  active ? 'text-slate-200' : 'text-slate-500'
+                                }`}
+                              >
+                                {item.subtitle}
+                              </span>
+                            </span>
+                          </span>
+                          {item.id === 'approval' && pendingDraftCount > 0 && (
+                            <span className="font-mono text-[11px] font-bold tabular-nums">
+                              {pendingDraftCount}
+                            </span>
+                          )}
+                          {item.id === 'user-approval' && pendingUserCount > 0 && (
+                            <span className="font-mono text-[11px] font-bold tabular-nums">
+                              {pendingUserCount}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
                 );
               })}
             </nav>
@@ -1205,6 +1433,18 @@ export default function App() {
                         </span>
                       </div>
                       <div className="flex items-center justify-between text-slate-600">
+                        <span>ลงทะเบียน/ย้ายเครื่องจักร</span>
+                        <span className="font-semibold text-slate-900">
+                          {canRegisterMachine ? 'อนุญาต' : 'ไม่อนุญาต'}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between text-slate-600">
+                        <span>เปลี่ยนสถานะเครื่องจักร</span>
+                        <span className="font-semibold text-slate-900">
+                          {userProfile?.canUpdateMachineStatus ? 'อนุญาต' : 'ไม่อนุญาต'}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between text-slate-600">
                         <span>MFA (TOTP)</span>
                         <span className="font-semibold text-slate-900">
                           {userProfile?.mfaRequired
@@ -1293,6 +1533,90 @@ export default function App() {
 
         {/* Page Viewport */}
         <main className="mx-auto w-full max-w-[1440px] flex-1 p-4 sm:p-6 lg:p-8">
+          {isInitialSystemOwnerBootstrap && (
+            <div className="mb-6 rounded-xl border border-amber-300 bg-amber-50 p-5 text-slate-900">
+              <div className="flex flex-wrap items-start justify-between gap-4">
+                <div className="flex items-start gap-3">
+                  <Shield className="mt-0.5 h-5 w-5 shrink-0 text-amber-800" />
+                  <div className="space-y-1.5">
+                    <h2 className="text-base font-bold text-amber-950">
+                      สิทธิ์เจ้าของระบบเริ่มต้น (Initial System Owner Access)
+                    </h2>
+                    <p className="text-xs leading-relaxed text-amber-950">
+                      บัญชี <span className="font-mono font-semibold">{employeeEmail}</span>{' '}
+                      ยืนยันตัวตนสำเร็จและได้รับสิทธิ์เข้าถึง Dashboard เพื่อจัดการผู้ใช้และระบบทั้งหมดแล้ว
+                      กรุณายืนยันตั้งค่าบัญชีตนเองเป็น{' '}
+                      <span className="font-semibold">Primary Super Admin</span>{' '}
+                      เพื่อบันทึกสิทธิ์ถาวรและปิดโหมด Initial Setup
+                    </p>
+                    {initialSetupActionError && (
+                      <p className="text-xs font-medium text-red-700">{initialSetupActionError}</p>
+                    )}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleConfirmInitialSuperAdmin()}
+                  disabled={confirmingInitialAdmin}
+                  className="inline-flex items-center gap-2 whitespace-nowrap rounded-lg bg-[#0F2942] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#1E3A5F] disabled:opacity-50"
+                >
+                  <Shield className="h-3.5 w-3.5" />
+                  {confirmingInitialAdmin
+                    ? 'กำลังบันทึกสิทธิ์ Super Admin...'
+                    : 'กำหนดบัญชีตนเองเป็น Super Admin หลัก'}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {initialSetupSuccessInfo && (
+            <div className="mb-6 rounded-xl border border-emerald-300 bg-emerald-50 p-5 text-slate-900">
+              <div className="flex flex-wrap items-start justify-between gap-4">
+                <div className="flex items-start gap-3">
+                  <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-emerald-700" />
+                  <div className="space-y-2">
+                    <h2 className="text-base font-bold text-emerald-950">
+                      ตั้งค่าผู้ดูแลระบบหลักเรียบร้อยแล้ว
+                    </h2>
+                    <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-xs text-emerald-900">
+                      <span>
+                        Email ผู้ดูแลระบบ:{' '}
+                        <span className="font-mono font-semibold text-slate-900">
+                          {initialSetupSuccessInfo.email}
+                        </span>
+                      </span>
+                      <span aria-hidden="true" className="text-emerald-400">
+                        ·
+                      </span>
+                      <span>
+                        Role:{' '}
+                        <span className="font-semibold text-slate-900">
+                          {initialSetupSuccessInfo.role}
+                        </span>
+                      </span>
+                      <span aria-hidden="true" className="text-emerald-400">
+                        ·
+                      </span>
+                      <span>
+                        Account Status:{' '}
+                        <span className="font-semibold text-emerald-800">
+                          {initialSetupSuccessInfo.accountStatus}
+                        </span>
+                      </span>
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setInitialSetupSuccessInfo(null)}
+                  className="whitespace-nowrap rounded-lg bg-[#0F2942] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1E3A5F]"
+                >
+                  รับทราบและจัดการระบบ
+                </button>
+              </div>
+            </div>
+          )}
+
           {activePage === 'dashboard' && (
             <DashboardView
               isPortalAuthenticated={isPortalAuthenticated}
@@ -1368,6 +1692,51 @@ export default function App() {
             />
           )}
 
+          {activePage === 'machine-dashboard' && (
+            <MachineLocationDashboardView
+              snapshot={machineSnapshot}
+              rhpTransactions={transactions}
+              loading={machineLoading}
+              canRegisterMachine={canRegisterMachine}
+              onRefresh={refreshMachinesOnly}
+              onNavigateRegister={() => setActivePage('machine-register')}
+              onSelectMachine={(id) => openMachineDetail(id, 'overview')}
+            />
+          )}
+
+          {activePage === 'machine-database' && (
+            <MachineDatabaseView
+              snapshot={machineSnapshot}
+              rhpTransactions={transactions}
+              spreadsheetConnected={connection.connected}
+              loading={machineLoading}
+              userProfile={userProfile}
+              onRefresh={refreshMachinesOnly}
+              onNavigateRegister={() => setActivePage('machine-register')}
+              onOpenMachine={(id, tab) => openMachineDetail(id, tab || 'overview')}
+            />
+          )}
+
+          {activePage === 'machine-register' && canRegisterMachine && (
+            <MachineRegisterView
+              snapshot={machineSnapshot}
+              userProfile={userProfile}
+              onRegistered={refreshMachinesOnly}
+              onNavigateDatabase={() => setActivePage('machine-database')}
+              onSelectMachine={(id) => openMachineDetail(id, 'overview')}
+            />
+          )}
+
+          {activePage === 'machine-movements' && (
+            <MachineMovementHistoryView
+              snapshot={machineSnapshot}
+              loading={machineLoading}
+              userProfile={userProfile}
+              onRefresh={refreshMachinesOnly}
+              onOpenMachine={(id, tab, corr) => openMachineDetail(id, tab || 'movements', corr || null)}
+            />
+          )}
+
           {activePage === 'user-approval' && isSuperAdmin && (
             <UserApprovalCenterView
               userProfile={userProfile}
@@ -1417,6 +1786,22 @@ export default function App() {
           )}
         </main>
       </div>
+
+      <MachineDetailModal
+        open={Boolean(selectedMachineId)}
+        machineRecordId={selectedMachineId}
+        initialTab={selectedMachineInitialTab}
+        initialCorrectionMovement={selectedCorrectionTarget}
+        snapshot={machineSnapshot}
+        rhpTransactions={transactions}
+        machineAuditLogs={machineAuditLogs}
+        userProfile={userProfile}
+        onClose={() => {
+          setSelectedMachineId(null);
+          setSelectedCorrectionTarget(null);
+        }}
+        onMutated={refreshMachinesOnly}
+      />
 
       <SheetsSetupModal
         open={setupModalOpen}
